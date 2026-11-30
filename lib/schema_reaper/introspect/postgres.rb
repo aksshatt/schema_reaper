@@ -45,23 +45,31 @@ module SchemaReaper
       #   pg_rewrite -- a view or materialized view's query, or a rule. It
       #                 points at each column it reads, or at the table alone
       #                 (attnum 0) when it reads none, e.g. SELECT count(*);
-      #   pg_attrdef -- a generated column's expression;
-      #   pg_trigger -- a trigger declared UPDATE OF the column.
+      #   pg_attrdef    -- a generated column's expression;
+      #   pg_trigger    -- a trigger declared UPDATE OF the column;
+      #   pg_constraint -- a FOREIGN KEY referencing the table, on the
+      #                    referenced (unique) columns. Only the top-level
+      #                    constraint is kept, not the copies PostgreSQL
+      #                    makes for each partition (conparentid <> 0).
       # A CHECK constraint is left out: it is dropped along with its column.
       # Trigger *functions* record no dependency on the columns they touch, so
       # they stay invisible here.
       #
       # An edge onto a partition is filed under its partitioned root, since
       # dropping the root's column or the root itself recurses into it. A
-      # rule on the table itself blocks dropping a column it reads, but is no
-      # sign that anything outside the table uses it, so it is left out of
-      # :table.
+      # rule or a self-referencing foreign key on the table itself blocks
+      # dropping a column it uses, but is no sign that anything outside the
+      # table uses it, so it is left out of :table.
       #
       # One query for every scanned schema: per table, planning this join
       # costs far more than running it.
       DEPENDENTS_SQL = <<~SQL
         SELECT n.nspname AS schemaname, root.relname AS tablename, a.attname,
-               (d.classid = 'pg_rewrite'::regclass AND v.oid <> t.oid AND v.oid <> root.oid) AS external,
+               CASE d.classid
+                 WHEN 'pg_rewrite'::regclass THEN v.oid <> t.oid AND v.oid <> root.oid
+                 WHEN 'pg_constraint'::regclass THEN %<fk_root>s <> root.oid
+                 ELSE false
+               END AS external,
                CASE d.classid
                  WHEN 'pg_rewrite'::regclass THEN
                    CASE v.relkind
@@ -70,6 +78,7 @@ module SchemaReaper
                      ELSE 'rule ' || r.rulename || ' on ' || v.oid::regclass::text
                    END
                  WHEN 'pg_attrdef'::regclass THEN 'generated column ' || ga.attname
+                 WHEN 'pg_constraint'::regclass THEN 'foreign key ' || fk.conname || ' on ' || fk.conrelid::regclass::text
                  ELSE 'trigger ' || tg.tgname
                END AS dependent
         FROM pg_depend d
@@ -82,13 +91,67 @@ module SchemaReaper
         LEFT JOIN pg_attrdef ad ON d.classid = 'pg_attrdef'::regclass AND ad.oid = d.objid
         LEFT JOIN pg_attribute ga ON ga.attrelid = ad.adrelid AND ga.attnum = ad.adnum
         LEFT JOIN pg_trigger tg ON d.classid = 'pg_trigger'::regclass AND tg.oid = d.objid
+        LEFT JOIN pg_constraint fk ON d.classid = 'pg_constraint'::regclass AND fk.oid = d.objid
         WHERE d.refclassid = 'pg_class'::regclass AND d.deptype = 'n'
-          AND d.classid IN ('pg_rewrite'::regclass, 'pg_attrdef'::regclass, 'pg_trigger'::regclass)
+          AND d.classid IN ('pg_rewrite'::regclass, 'pg_attrdef'::regclass, 'pg_trigger'::regclass,
+                            'pg_constraint'::regclass)
+          AND (d.classid <> 'pg_constraint'::regclass OR (fk.contype = 'f'%<top_level_fk>s))
           AND n.nspname = ANY($1::text[])
         ORDER BY dependent
       SQL
 
       NO_DEPENDENTS = { columns: {}, table: [] }.freeze
+
+      # A partitioned parent's index (relkind 'I') is never scanned itself --
+      # the planner scans each partition's index -- so its usage is the sum
+      # over the leaf partitions, or every such index would look unused.
+      #
+      # Columns come back in index-key order via pg_get_indexdef(indexrelid,
+      # column_no, pretty), keyed by column position rather than table attnum
+      # so it renders a plain column and an expression uniformly and never
+      # silently drops one. indnkeyatts excludes INCLUDE columns, which are
+      # payload only. partial (indpred IS NOT NULL) lets analyzers refuse to
+      # treat a conditional index as if it covered every row. constraint_name
+      # is the PRIMARY KEY / UNIQUE / EXCLUDE constraint the index enforces;
+      # contype keeps out foreign keys, whose conindid is the *referenced*
+      # table's index; matching conrelid first lets the lookup use
+      # pg_constraint's conrelid index, as conindid has none.
+      #
+      # key_options is, per key column, what decides whether two indexes on
+      # the same columns can stand in for each other: the operator class
+      # (text_pattern_ops serves LIKE, the default does not), the collation
+      # (it sets the sort order) and indoption's DESC / NULLS FIRST bits.
+      # Indexing columns 0-based is right here: indclass, indcollation and
+      # indoption are oidvector / int2vector, which subscript from 0.
+      INDEXES_SQL = <<~SQL
+        SELECT i.relname AS name, (i.relkind = 'I') AS partitioned,
+               ix.indisunique AS "unique", ix.indisprimary AS "primary",
+               (ix.indpred IS NOT NULL) AS partial,
+               %<scans>s AS scans,
+               (SELECT con.conname FROM pg_constraint con
+                WHERE con.conrelid = t.oid AND con.conindid = i.oid AND con.contype IN ('p', 'u', 'x')
+                LIMIT 1) AS constraint_name,
+               am.amname AS access_method, %<nulls_not_distinct>s AS nulls_not_distinct,
+               array_to_string(
+                 array_agg(pg_get_indexdef(ix.indexrelid, k.ord::int, true) ORDER BY k.ord),
+                 '%<separator>s'
+               ) AS cols,
+               array_to_string(
+                 array_agg(concat_ws(' ', opc.opcname, coll.collname, ix.indoption[k.ord - 1]) ORDER BY k.ord),
+                 '%<separator>s'
+               ) AS key_options
+        FROM pg_class t
+        JOIN pg_index ix ON t.oid = ix.indrelid
+        JOIN pg_class i ON i.oid = ix.indexrelid
+        JOIN pg_am am ON am.oid = i.relam
+        JOIN LATERAL generate_series(1, ix.indnkeyatts) AS k(ord) ON TRUE
+        LEFT JOIN pg_opclass opc ON opc.oid = ix.indclass[k.ord - 1]
+        LEFT JOIN pg_collation coll ON coll.oid = ix.indcollation[k.ord - 1]
+        LEFT JOIN pg_stat_user_indexes s ON s.indexrelid = i.oid
+        WHERE t.relnamespace = $1::regnamespace AND t.relname = $2
+        GROUP BY t.oid, i.oid, i.relname, i.relkind, am.amname, ix.indisunique, ix.indisprimary, ix.indpred,
+                 %<nulls_not_distinct>s, s.idx_scan
+      SQL
 
       # Tables in `public` keep their bare name, so every existing config,
       # baseline and finding id stays valid; tables in any other scanned schema
@@ -213,7 +276,15 @@ module SchemaReaper
       end
 
       def dependents_sql
-        format(DEPENDENTS_SQL, root: pg12? ? "COALESCE(pg_partition_root(t.oid), t.oid)" : "t.oid")
+        format(DEPENDENTS_SQL, root: partition_root_sql("t.oid"), fk_root: partition_root_sql("fk.conrelid"),
+                               top_level_fk: version_num >= 110_000 ? " AND fk.conparentid = 0" : "")
+      end
+
+      # The partitioned table at the top of a relation's tree, or the relation
+      # itself. pg_partition_root is PostgreSQL 12+; before it, a relation
+      # stands for itself.
+      def partition_root_sql(oid)
+        pg12? ? "COALESCE(pg_partition_root(#{oid}), #{oid})" : oid
       end
 
       # avg_width covers non-null values only, and a NULL takes no space in
@@ -247,43 +318,10 @@ module SchemaReaper
         end
       end
 
-      # A partitioned parent's index (relkind 'I') is never scanned itself --
-      # the planner scans each partition's index -- so its usage is the sum
-      # over the leaf partitions, or every such index would look unused.
-      #
-      # Columns come back in index-key order via pg_get_indexdef(indexrelid,
-      # column_no, pretty), keyed by column position rather than table attnum
-      # so it renders a plain column and an expression uniformly and never
-      # silently drops one. indnkeyatts excludes INCLUDE columns, which are
-      # payload only. partial (indpred IS NOT NULL) lets analyzers refuse to
-      # treat a conditional index as if it covered every row. constraint_name
-      # is the PRIMARY KEY / UNIQUE / EXCLUDE constraint the index enforces;
-      # contype keeps out foreign keys, whose conindid is the *referenced*
-      # table's index; matching conrelid first lets the lookup use
-      # pg_constraint's conrelid index, as conindid has none.
       def indexes_for(namespace, table)
-        exec(<<~SQL, [namespace, table]).map do |r|
-          SELECT i.relname AS name, (i.relkind = 'I') AS partitioned,
-                 ix.indisunique AS "unique", ix.indisprimary AS "primary",
-                 (ix.indpred IS NOT NULL) AS partial,
-                 #{partitioned_index_scans_sql} AS scans,
-                 (SELECT con.conname FROM pg_constraint con
-                  WHERE con.conrelid = t.oid AND con.conindid = i.oid AND con.contype IN ('p', 'u', 'x')
-                  LIMIT 1) AS constraint_name,
-                 array_to_string(
-                   array_agg(pg_get_indexdef(ix.indexrelid, k.ord::int, true) ORDER BY k.ord),
-                   '#{COLUMN_SEPARATOR}'
-                 ) AS cols
-          FROM pg_class t
-          JOIN pg_index ix ON t.oid = ix.indrelid
-          JOIN pg_class i ON i.oid = ix.indexrelid
-          JOIN LATERAL generate_series(1, ix.indnkeyatts) AS k(ord) ON TRUE
-          LEFT JOIN pg_stat_user_indexes s ON s.indexrelid = i.oid
-          WHERE t.relnamespace = $1::regnamespace AND t.relname = $2
-          GROUP BY t.oid, i.oid, i.relname, i.relkind, ix.indisunique, ix.indisprimary, ix.indpred, s.idx_scan
-        SQL
-          build_index(r)
-        end
+        sql = format(INDEXES_SQL, scans: partitioned_index_scans_sql, nulls_not_distinct: nulls_not_distinct_sql,
+                                  separator: COLUMN_SEPARATOR)
+        exec(sql, [namespace, table]).map { |r| build_index(r) }
       end
 
       def build_index(row)
@@ -291,7 +329,9 @@ module SchemaReaper
           name: row["name"], columns: row["cols"].split(COLUMN_SEPARATOR),
           unique: row["unique"] == "t", primary: row["primary"] == "t", partial: row["partial"] == "t",
           scans: row["scans"]&.to_i, partitioned: row["partitioned"] == "t",
-          constraint: row["constraint_name"]
+          constraint: row["constraint_name"], access_method: row["access_method"],
+          key_options: row["key_options"].split(COLUMN_SEPARATOR, -1),
+          nulls_not_distinct: row["nulls_not_distinct"] == "t"
         )
       end
 
@@ -421,6 +461,12 @@ module SchemaReaper
 
       def pg12?
         version_num >= 120_000
+      end
+
+      # UNIQUE NULLS NOT DISTINCT arrived in PostgreSQL 15; before it, every
+      # unique index treats NULLs as distinct.
+      def nulls_not_distinct_sql
+        version_num >= 150_000 ? "ix.indnullsnotdistinct" : "false"
       end
 
       def partitioned_index_scans_sql

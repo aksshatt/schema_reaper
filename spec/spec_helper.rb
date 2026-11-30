@@ -64,7 +64,10 @@ def fake_index(attrs)
     primary: attrs.fetch(:primary, false),
     partial: attrs.fetch(:partial, false),
     scans: attrs[:scans],
-    constraint: attrs[:constraint]
+    constraint: attrs[:constraint],
+    access_method: attrs[:access_method],
+    key_options: attrs[:key_options],
+    nulls_not_distinct: attrs[:nulls_not_distinct]
   )
 end
 

@@ -455,5 +455,87 @@ RSpec.describe SchemaReaper::Introspect::Postgres do
         @conn.exec("DROP TABLE IF EXISTS sr_deps_child")
       end
     end
+
+    describe "what makes two indexes interchangeable, and inbound foreign keys" do
+      before(:all) do
+        @conn.exec(<<~SQL)
+          DROP TABLE IF EXISTS sr_eq, sr_fk_target, sr_fk_source, sr_fk_self, sr_fk_parted CASCADE;
+          CREATE TABLE sr_eq (id int PRIMARY KEY, email text, a int, b int);
+          CREATE INDEX sr_eq_email ON sr_eq (email);
+          CREATE INDEX sr_eq_email_pattern ON sr_eq (email text_pattern_ops);
+          CREATE INDEX sr_eq_email_c ON sr_eq (email COLLATE "C");
+          CREATE INDEX sr_eq_a_b_desc ON sr_eq (a, b DESC);
+          CREATE INDEX sr_eq_a_hash ON sr_eq USING hash (a);
+
+          CREATE TABLE sr_fk_target (id int PRIMARY KEY, uuid text UNIQUE, note text);
+          CREATE TABLE sr_fk_source (id int PRIMARY KEY, target_uuid text REFERENCES sr_fk_target (uuid));
+          -- A self-reference uses the table, but is no sign anything outside does.
+          CREATE TABLE sr_fk_self (id int PRIMARY KEY, parent_id int REFERENCES sr_fk_self (id));
+          -- Partitioned on the referencing side: PostgreSQL copies the
+          -- constraint onto every partition; only the top-level one counts.
+          CREATE TABLE sr_fk_parted (id int, target_id int REFERENCES sr_fk_target (id)) PARTITION BY RANGE (id);
+          CREATE TABLE sr_fk_parted_1 PARTITION OF sr_fk_parted FOR VALUES FROM (0) TO (10);
+          CREATE TABLE sr_fk_parted_2 PARTITION OF sr_fk_parted FOR VALUES FROM (10) TO (20);
+        SQL
+      end
+
+      after(:all) do
+        @conn&.exec("DROP TABLE IF EXISTS sr_eq, sr_fk_target, sr_fk_source, sr_fk_self, sr_fk_parted CASCADE")
+      end
+
+      let(:db) { described_class.new(db_url).call }
+
+      def index(table, name)
+        db.table(table).indexes.find { |i| i.name == name }
+      end
+
+      it "tells apart indexes on the same column by operator class, collation and sort order" do
+        plain = index("sr_eq", "sr_eq_email")
+        options = [plain, index("sr_eq", "sr_eq_email_pattern"), index("sr_eq", "sr_eq_email_c")].map(&:keys)
+        expect(options.uniq.size).to eq(3)
+        expect(index("sr_eq", "sr_eq_email_pattern").key_options.first).to include("text_pattern_ops")
+        expect( # 3 = DESC|NULLS FIRST
+          index("sr_eq", "sr_eq_a_b_desc").key_options.map do |o|
+            o.split.last
+          end
+        ).to eq(%w[0 3])
+      end
+
+      it "records the access method" do
+        expect(index("sr_eq", "sr_eq_email").access_method).to eq("btree")
+        expect(index("sr_eq", "sr_eq_a_hash").access_method).to eq("hash")
+      end
+
+      it "records UNIQUE NULLS NOT DISTINCT on PostgreSQL 15+" do
+        skip "needs PostgreSQL 15+" if @conn.server_version < 150_000
+
+        @conn.exec("CREATE UNIQUE INDEX sr_eq_email_nnd ON sr_eq (email) NULLS NOT DISTINCT")
+        expect(index("sr_eq", "sr_eq_email_nnd").nulls_not_distinct).to be(true)
+        expect(index("sr_eq", "sr_eq_email").nulls_not_distinct).to be(false)
+      ensure
+        @conn.exec("DROP INDEX IF EXISTS sr_eq_email_nnd")
+      end
+
+      it "lists a foreign key from another table against the table and the column it references" do
+        target = db.table("sr_fk_target")
+        expect(target.column("uuid").dependents).to eq(["foreign key sr_fk_source_target_uuid_fkey on sr_fk_source"])
+        expect(target.dependents).to include("foreign key sr_fk_source_target_uuid_fkey on sr_fk_source")
+        expect(target.column("note").dependents).to be_empty
+      end
+
+      it "does not count the referencing side's own column" do
+        expect(db.table("sr_fk_source").column("target_uuid").dependents).to be_empty
+        expect(db.table("sr_fk_source").dependents).to be_empty
+      end
+
+      it "keeps a self-referencing foreign key off the table's list" do
+        expect(db.table("sr_fk_self").dependents).to be_empty
+      end
+
+      it "lists a partitioned table's foreign key once, by its top-level constraint" do
+        fks = db.table("sr_fk_target").dependents.grep(/sr_fk_parted/)
+        expect(fks).to eq(["foreign key sr_fk_parted_target_id_fkey on sr_fk_parted"])
+      end
+    end
   end
 end

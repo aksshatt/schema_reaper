@@ -33,7 +33,7 @@ RSpec.describe "data-shape analyzers" do
       )
       evidence = findings(described_class, schema).first.evidence
 
-      expect(evidence.last).to include("read by view directory", "before removing the column")
+      expect(evidence.last).to include("used by view directory", "before removing the column")
     end
   end
 
