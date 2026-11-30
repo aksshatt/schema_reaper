@@ -1,21 +1,18 @@
 # frozen_string_literal: true
 
-require_relative "bytes"
+require "io/console"
+require "shellwords"
 require_relative "ansi"
 require_relative "rollup"
 require_relative "reclaim"
 
 module SchemaReaper
   module Reporters
-    # Human-readable terminal report: a summary line, then findings. Findings
-    # that say the same thing about different tables are rolled up into one
-    # entry; the rest are grouped by table and sorted by confidence. Colour is
-    # used only on an interactive terminal (see Ansi).
+    # Human-readable scan results, ordered by severity and then confidence.
     class Table
       SEV_ORDER = { high: 0, medium: 1, low: 2 }.freeze
-
-      # Width to wrap the target list of a rolled-up entry.
-      TARGET_LINE_WIDTH = 92
+      TITLES = { dead_column: "Possibly unused column", dead_table: "Possibly unused table",
+                 missing_fk_index: "Missing foreign key index", unused_index: "Possibly unused index" }.freeze
 
       def initialize(findings, io: $stdout, color: nil)
         @findings = findings
@@ -24,27 +21,17 @@ module SchemaReaper
       end
 
       def render
-        return render_clean if @findings.empty?
+        @io.puts @a.paint("SCHEMA REAPER", :bold, :cyan), "━━━━━━━━━━━━━"
+        return @io.puts("No findings matched this scan.") if @findings.empty?
 
-        header
-        rolled_up.each { |key, group| render_rollup(key, group) }
-        grouped(itemised).each { |table, group| render_table(table, group) }
-        footer
+        groups = @findings.group_by(&:severity).sort_by { |severity, _| SEV_ORDER.fetch(severity, 9) }
+        @io.puts scope_text, groups.map { |severity, group| "#{group.size} #{severity}" }.join(" · ")
+        summary = Reclaim.summary(@findings)
+        @io.puts summary if summary
+        groups.each { |entry| render_group(entry.last) }
       end
 
       private
-
-      def render_clean
-        @io.puts @a.paint("  ✓ no findings — schema is lean", :green, :bold)
-      end
-
-      def header
-        @io.puts
-        @io.puts "  #{@a.paint("schema_reaper", :bold)}  #{@a.paint(scope_text, :bold)}"
-        @io.puts "  #{@a.paint(type_breakdown, :dim)}"
-        @io.puts "  #{@a.paint(reclaim_text, :dim)}" if reclaim_text
-        @io.puts
-      end
 
       def scope_text
         tables = @findings.map(&:table).uniq.size
@@ -52,113 +39,61 @@ module SchemaReaper
           "#{tables} table#{"s" unless tables == 1}"
       end
 
-      def type_breakdown
-        @findings.group_by(&:type).transform_values(&:size)
-                 .sort_by { |_t, n| -n }
-                 .map { |t, n| "#{t} #{n}" }.join(" · ")
+      def render_group(group)
+        rolled, items = Rollup.partition(group)
+        entries = rolled + items.map { |f| [[f.type, f.evidence, f.suggested_fix], [f]] }
+        entries.sort_by { |_key, members| [-members.map(&:confidence).max, members.first.id] }
+               .each { |key, members| render_entry(key, members) }
       end
 
-      def reclaim_text
-        Reclaim.summary(@findings)
-      end
-
-      def rolled_up
-        partitioned.first
-      end
-
-      def itemised
-        partitioned.last
-      end
-
-      def partitioned
-        @partitioned ||= Rollup.partition(@findings)
-      end
-
-      def render_rollup(key, group)
+      def render_entry(key, members)
         type, evidence, fix = key
-        first = group.first
-        @io.puts rollup_head(type, first, group.size)
-        @io.puts "           #{@a.paint(evidence, :dim)}"
-        @io.puts "           #{@a.paint("→ #{fix}", :green)}"
-        target_lines(group).each { |line| @io.puts "           #{@a.paint(line, :dim)}" }
-        @io.puts
+        first = members.first
+        single = members.one?
+        targets = members.map { |f| [f.table, f.target_label].compact.join(".") }.sort
+        title = single ? targets.first : "#{members.size} targets"
+        @io.puts "", "#{@a.severity(first.severity, first.severity.to_s.upcase)}  #{@a.paint(title, :bold)}"
+        render_metadata(type, members)
+        row("Targets", targets.join(" · ")) unless single
+        row("Evidence", evidence)
+        row("Review", fix)
+        @io.puts "  Details   schema_reaper explain #{Shellwords.escape(first.id)}" if single
       end
 
-      def rollup_head(type, first, count)
-        pct = (first.confidence * 100).round
-        bar = @a.confidence_bar(first.confidence, first.severity)
-        sev = @a.severity(first.severity, format("%-6s", first.severity))
-        format("    %s %3d%%  %s  %s  %s", bar, pct, sev,
-               @a.paint(format("%-19s", type), :bold),
-               @a.paint("#{count} targets", :bold, :magenta))
+      def render_metadata(type, members)
+        name = TITLES.fetch(type) { type.to_s.tr("_", " ").capitalize }
+        meta = [name, confidence(members)]
+        bytes = members.sum(&:reclaimable_bytes)
+        meta << "~#{Bytes.human(bytes)} reclaimable" if bytes.positive? && @findings.size > members.size
+        @io.puts "  #{meta.join(" · ")}"
       end
 
-      # "users.team_id · orders.buyer_id · ..." wrapped to a readable width.
-      def target_lines(group)
-        labels = group.map { |f| [f.table, f.target_label].compact.join(".") }.sort
-        labels.each_with_object([+""]) do |label, lines|
-          lines << +"" if !lines.last.empty? && lines.last.length + label.length + 3 > TARGET_LINE_WIDTH
-          lines.last << " · " unless lines.last.empty?
-          lines.last << label
+      def confidence(members)
+        limits = members.map { |f| (f.confidence * 100).round }.minmax.uniq
+        "#{limits.join("–")}% confidence"
+      end
+
+      def width
+        columns = @io.winsize.last if @io.respond_to?(:winsize) && @io.tty?
+        columns.to_i.positive? ? columns : 80
+      rescue SystemCallError, IOError
+        80
+      end
+
+      def row(label, paragraphs)
+        indent = " " * 12
+        limit = [width - indent.size, 1].max
+        prefix = format("  %-10s", label)
+        lines = Array(paragraphs).flat_map { |paragraph| wrap(paragraph, limit) }
+        lines.each_with_index { |line, i| @io.puts((i.zero? ? prefix : indent) + line) }
+      end
+
+      def wrap(paragraph, limit)
+        paragraph.split.each_with_object([+""]) do |word, lines|
+          lines << +"" if !lines.last.empty? && lines.last.size + word.size + 1 > limit
+          lines.last << " " unless lines.last.empty?
+          lines.last << word
         end
-      end
-
-      def grouped(findings)
-        findings
-          .sort_by { |f| [-f.confidence, SEV_ORDER.fetch(f.severity, 9)] }
-          .group_by(&:table)
-      end
-
-      def render_table(table, group)
-        @io.puts "  #{@a.paint(table, :bold, :magenta)}"
-        group.each { |f| render_finding(f) }
-        @io.puts
-      end
-
-      def render_finding(finding)
-        @io.puts finding_head(finding)
-        @io.puts "           #{@a.paint(evidence_line(finding), :dim)}"
-        fix = "→ #{finding.suggested_fix}"
-        @io.puts "           #{@a.paint(fix, :green)}"
-      end
-
-      def finding_head(finding)
-        pct = (finding.confidence * 100).round
-        bar = @a.confidence_bar(finding.confidence, finding.severity)
-        sev = @a.severity(finding.severity, format("%-6s", finding.severity))
-        label = finding.target_label
-        type_text = label ? format("%-19s", finding.type) : finding.type.to_s
-
-        head = format("    %s %3d%%  %s  %s", bar, pct, sev, @a.paint(type_text, :bold))
-        head << "  #{label}" if label
-        head << rjust_bytes(finding)
-        head
-      end
-
-      def rjust_bytes(finding)
-        return "" unless finding.reclaimable_bytes.positive?
-
-        human = Bytes.human(finding.reclaimable_bytes)
-        "  #{@a.paint(human, :dim)}"
-      end
-
-      def evidence_line(finding)
-        finding.evidence.join(" · ")
-      end
-
-      def footer
-        by_sev = @findings.group_by(&:severity)
-        tally = SEV_ORDER.keys.filter_map do |sev|
-          n = by_sev[sev]&.size
-          @a.severity(sev, "#{sev} #{n}") if n
-        end.join("   ")
-
-        @io.puts "  #{tally}"
-        @io.puts "  #{@a.paint(type_breakdown, :dim)}"
-      end
-
-      def total_reclaimable
-        @findings.sum(&:reclaimable_bytes)
       end
     end
   end

@@ -44,7 +44,7 @@ In a Rails app that's it — the connection comes from `config/database.yml`.
 You get a report like this:
 
 <p align="center">
-  <img src="docs/assets/terminal.svg" width="100%" alt="Terminal output of bundle exec schema_reaper scan: 3 findings across 2 tables — users.team_id has no covering index (90%, medium, fix: add_index :users, :team_id); users.api_key is NULL in every row (85%, high, 46.9 KB reclaimable); table stale_exports has no model or query reference and holds 0 rows (85%, high, fix: drop_table :stale_exports after confirming no external consumer)." />
+  <img src="docs/assets/cli-scan-preview.png" width="100%" alt="Scan results showing a possibly unused table and a duplicate index, with severity, confidence, evidence, suggested actions and explain commands." />
 </p>
 
 > [!TIP]
@@ -59,6 +59,12 @@ You get a report like this:
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/pipeline-dark.svg">
   <img src="docs/assets/pipeline-light.svg" width="100%" alt="Three inputs — the live PostgreSQL schema and statistics, a static scan of your codebase, and an optional runtime signal — feed seven analyzers. Their scored findings become reports in four formats, a CI baseline gate, scheduled webhook and email reports, and staged removal migrations.">
 </picture>
+
+On an interactive terminal, a three-stage indicator follows the scan from database
+introspection through code scanning to analysis. The report lists high-severity
+findings first. Each individual finding shows its evidence, a suggested action,
+and a `schema_reaper explain` command for the full details. Use `--no-color`
+for a static, plain-text report.
 
 Findings that say the same thing about different tables are rolled up into one
 entry; when several analyzers flag the same column, the strongest finding wins

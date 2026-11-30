@@ -3,6 +3,7 @@
 require "thor"
 require_relative "../schema_reaper"
 require_relative "cli/baseline_support"
+require_relative "reporters/scan_progress"
 
 module SchemaReaper
   # Command-line entry point. See `exe/schema_reaper`.
@@ -30,7 +31,7 @@ module SchemaReaper
     option :min_confidence, type: :numeric,
                             desc: "hide findings below this confidence (default: min_confidence in config, 0.0)"
     def scan
-      findings = run(min_confidence: options[:min_confidence])
+      findings = scan_findings
       render_report(findings)
 
       History.new(config.history_log).record(findings) if options[:record]
@@ -126,9 +127,16 @@ module SchemaReaper
                              min_confidence: min_confidence)
     end
 
-    def run(min_confidence: nil)
-      runner(min_confidence: min_confidence).run
+    def scan_findings
+      Reporters::ScanProgress.new.during(options) do |progress|
+        run(min_confidence: options[:min_confidence], &progress)
+      end
+    end
+
+    def run(min_confidence: nil, &progress)
+      runner(min_confidence: min_confidence).run(&progress)
     rescue SchemaReaper::Error => e
+      progress&.call(nil, nil)
       console.problem(e.message)
       exit 1
     end
