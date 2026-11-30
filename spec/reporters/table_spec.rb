@@ -19,49 +19,49 @@ RSpec.describe SchemaReaper::Reporters::Table do
   end
 
   it "shows a clean-state line when there are no findings" do
-    expect(render([])).to include("no findings")
+    expect(render([])).to include("No findings matched this scan.")
   end
 
   it "prints a summary header with count and reclaimable total" do
     out = render([finding])
-    expect(out).to include("schema_reaper", "1 finding", "7.8 KB reclaimable")
+    expect(out).to include("SCHEMA REAPER", "1 finding", "7.8 KB reclaimable")
   end
 
-  it "groups findings under their table name" do
+  it "identifies each target by table and column" do
     out = render([finding(table: "users"), finding(table: "orders", column: "x")])
-    expect(out).to match(/^  users$/)
-    expect(out).to match(/^  orders$/)
+    expect(out).to include("HIGH  users.legacy")
+    expect(out).to include("HIGH  orders.x")
   end
 
-  it "renders a confidence bar, percentage, severity and the fix arrow" do
+  it "labels confidence, severity and the suggested action" do
     out = render([finding(confidence: 0.6)])
-    expect(out).to include("███░░", "60%", "high", "→ remove_column :users, :legacy")
+    expect(out).to include("60% confidence", "HIGH", "Review    remove_column :users, :legacy")
   end
 
-  it "joins evidence with a middot" do
-    expect(render([finding])).to include("nothing references it · table holds ~1000 row(s)")
+  it "aligns each piece of evidence on a separate line" do
+    expect(render([finding])).to include("nothing references it\n            table holds ~1000 row(s)")
   end
 
   it "emits no ANSI escapes when colour is disabled" do
     expect(render([finding])).not_to include("\e[")
   end
 
-  it "shows a severity tally and a per-type breakdown in the footer" do
+  it "summarizes severity once and puts high severity first" do
     out = render([finding(severity: :high), finding(severity: :low, column: "b", type: :unused_index)])
-    expect(out).to include("high 1", "low 1")
-    expect(out).to include("dead_column 1", "unused_index 1")
+    expect(out).to include("1 high · 1 low")
+    expect(out.index("HIGH  users.legacy")).to be < out.index("LOW  users.b")
   end
 
   it "omits the trailing byte column on a finding that reclaims nothing" do
     out = render([finding(reclaimable_bytes: 0, bytes_per_row: 0)])
-    finding_line = out.lines.find { |l| l.include?("dead_column") }
+    finding_line = out.lines.find { |l| l.include?("Possibly unused column") }
     expect(finding_line).not_to match(/B\s*$/)
   end
 
   it "names the finding types and how many tables are affected" do
     out = render([finding(table: "users"), finding(table: "orders", type: :missing_fk_index)])
     expect(out).to include("2 findings across 2 tables")
-    expect(out).to include("dead_column 1", "missing_fk_index 1")
+    expect(out).to include("Possibly unused column", "Missing foreign key index")
   end
 
   it "reports the reclaim total when the row count is known" do
@@ -96,15 +96,24 @@ RSpec.describe SchemaReaper::Reporters::Table do
 
     expect(out).to include("4 targets")
     expect(out).to include("<column> has no covering index")
-    expect(out).to include("→ add_index :<table>, :<column>")
+    expect(out).to include("Review    add_index :<table>, :<column>")
     expect(out).to include("a_table.a_id", "d_table.d_id")
     expect(out.scan("has no covering index").size).to eq(1)
   end
 
+  it "orders individual and rolled-up findings by severity and shows the confidence range" do
+    repeated = %w[a b c d].map.with_index do |table, i|
+      finding(table: table, severity: :low, confidence: 0.6 + (i * 0.1))
+    end
+    out = render(repeated + [finding(confidence: 0.5)])
+    expect(out.index("HIGH  users.legacy")).to be < out.index("LOW  4 targets")
+    expect(out).to include("60–90% confidence", "schema_reaper explain dead_column/users/legacy")
+  end
+
   it "still spells out findings that are not repeated" do
     out = render([finding(table: "users"), finding(table: "orders", column: "x")])
-    expect(out).to match(/^  users$/)
-    expect(out).to match(/^  orders$/)
+    expect(out).to include("HIGH  users.legacy")
+    expect(out).to include("HIGH  orders.x")
     expect(out).not_to include("targets")
   end
 end

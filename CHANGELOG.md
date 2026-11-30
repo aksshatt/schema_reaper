@@ -1,8 +1,17 @@
 # Changelog
 
-## [Unreleased]
+## [2.2.0] - 2026-11-30
+
+### Changed
+- The terminal scan report presents findings by severity, with labeled evidence,
+  suggested actions and an explain command for individual findings. Repeated
+  findings show their confidence range. Interactive scans display progress
+  through database introspection, application scanning and analysis.
 
 ### Fixed
+- Duplicate-index recommendations preserve indexes referenced by foreign keys,
+  account for INCLUDE columns, and exclude invalid indexes from comparisons.
+  See [#31](https://github.com/aksshatt/schema_reaper/pull/31).
 - **`duplicate_index` no longer weakens a uniqueness guarantee.** A
   `UNIQUE NULLS NOT DISTINCT` index (PostgreSQL 15+) could be flagged as a
   duplicate of a plain unique index on the same column -- dropping it would

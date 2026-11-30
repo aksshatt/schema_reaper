@@ -22,21 +22,15 @@ module SchemaReaper
       load_plugins
     end
 
-    def run
+    def run(&progress)
       selected = analyzers
+      progress&.call(1, "Reading database schema")
       db = schema
-      warn_missing_query_history(db) if selected.include?(Analyzers::UnusedIndex)
+      warn_missing_query_history(db, &progress) if selected.include?(Analyzers::UnusedIndex)
+      progress&.call(2, "Scanning application code")
       scan = Static::Scanner.new(@config, root: @root).scan
-      ctx = Analyzers::Context.new(
-        schema: db,
-        used_tokens: scan.tokens,
-        scan: scan,
-        runtime: runtime_report,
-        gem_columns: gem_columns(db),
-        gem_owned_tables: gem_owned_tables,
-        config: @config
-      )
-
+      progress&.call(3, "Analyzing findings")
+      ctx = analysis_context(db, scan)
       findings = selected.flat_map { |klass| klass.new(ctx).call }
       dedupe(kept_in_code(findings, scan.keeps)).select { |f| f.confidence >= @min_confidence }
                                                 .sort_by do |f|
@@ -56,6 +50,18 @@ module SchemaReaper
     end
 
     private
+
+    def analysis_context(db, scan)
+      Analyzers::Context.new(
+        schema: db,
+        used_tokens: scan.tokens,
+        scan: scan,
+        runtime: runtime_report,
+        gem_columns: gem_columns(db),
+        gem_owned_tables: gem_owned_tables,
+        config: @config
+      )
+    end
 
     # `# schema_reaper:keep TARGET` in code silences a finding. TARGET is a
     # column (any table), table.column, a table (every finding on it) or an
@@ -90,6 +96,7 @@ module SchemaReaper
     def warn_missing_query_history(db)
       return if db.query_history?
 
+      yield nil, nil if block_given?
       Reporters::Console.new.notice(
         "unused_index skipped — only #{db.index_scan_total} scan(s) across " \
         "#{db.index_count} indexes, so there is no query history to judge by. " \

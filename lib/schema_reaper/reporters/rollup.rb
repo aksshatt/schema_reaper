@@ -24,11 +24,7 @@ module SchemaReaper
       end
 
       def key_for(finding)
-        [finding.type, shape(evidence_line(finding), finding), shape(finding.suggested_fix, finding)]
-      end
-
-      def evidence_line(finding)
-        finding.evidence.join(" · ")
+        [finding.type, finding.evidence.map { |line| shape(line, finding) }, shape(finding.suggested_fix, finding)]
       end
 
       # Masks the names a finding is about, each with its own placeholder, so
