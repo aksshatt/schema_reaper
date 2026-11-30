@@ -1,5 +1,29 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- **`duplicate_index` no longer weakens a uniqueness guarantee.** A
+  `UNIQUE NULLS NOT DISTINCT` index (PostgreSQL 15+) could be flagged as a
+  duplicate of a plain unique index on the same column -- dropping it would
+  let a second NULL in. Which of the two was flagged came down to their
+  names. A unique index is now only dropped in favour of one at least as
+  strong, and the NULLS NOT DISTINCT one is kept.
+- **`duplicate_index` only pairs indexes that can stand in for each other.**
+  Indexes were compared by column names alone, so a btree on a range column
+  was flagged as a duplicate of the GiST index behind an `EXCLUDE`
+  constraint -- and since 2.1.1 always, as the constraint's index was
+  preferred as the one to keep. Dropping it loses the btree's sorted output.
+  Two indexes now count as duplicates only with the same access method,
+  operator classes, collations and sort options, and only a btree is treated
+  as covering its leading prefix.
+- **A table another table's foreign key references is no longer reported as
+  dead.** `dead_table` suggested a `drop_table` that PostgreSQL refuses while
+  the foreign key exists, and `dead_column` likewise flagged a unique column
+  only a foreign key references. Inbound foreign keys now count as
+  dependents, like views and rules; a self-referencing one does not make its
+  own table look used.
+
 ## [2.1.1] - 2026-11-27
 
 ### Fixed

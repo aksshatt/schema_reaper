@@ -3,8 +3,9 @@
 module SchemaReaper
   # Plain-data representation of the database, produced by an introspector.
   # No ActiveRecord objects leak past this boundary.
-  # dependents: database objects that read the column -- views, materialized
-  # views, rules, generated columns, `UPDATE OF` triggers -- as labels such as
+  # dependents: database objects that use the column -- views, materialized
+  # views, rules, generated columns, `UPDATE OF` triggers, foreign keys that
+  # reference it -- as labels such as
   # "view active_users". Dropping the column would fail or cascade into them.
   Column = Struct.new(
     :name, :sql_type, :null, :default, :bytes,
@@ -33,10 +34,35 @@ module SchemaReaper
   # constraint: the PRIMARY KEY, UNIQUE or EXCLUDE constraint the index
   # enforces, if any. DROP INDEX refuses such an index -- only dropping the
   # constraint removes it -- so it is never offered as a remove_index.
+  # access_method: btree, gist, gin, hash, brin, ...
+  # key_options: per key column, its operator class, collation and
+  # DESC / NULLS FIRST options, opaque but comparable.
+  # nulls_not_distinct: UNIQUE NULLS NOT DISTINCT (PostgreSQL 15+), which also
+  # allows only one NULL -- a stronger guarantee than a plain unique index.
+  #
+  # Hand-built schemas that predate these leave them nil, which compares
+  # equal to nil and is treated as a default btree.
   Index = Struct.new(:name, :columns, :unique, :primary, :scans, :partial, :partitioned, :constraint,
+                     :access_method, :key_options, :nulls_not_distinct, :included_columns,
                      keyword_init: true) do
+    # Each key column with its options: two indexes are interchangeable only
+    # when these, and the access method, are equal.
+    def keys
+      options = key_options || []
+      columns.each_with_index.map { |column, i| [column, options[i]] }
+    end
+
+    def btree?
+      access_method.nil? || access_method == "btree"
+    end
+
+    # Whether this index can answer every query `other` can: both btrees
+    # whose keys start with all of other's keys, options included. Only a
+    # btree is searchable by a leading prefix of its columns, and a GiST
+    # index is no stand-in for a btree's sorted order even on the same
+    # column.
     def covers?(other)
-      columns.first(other.columns.length) == other.columns
+      btree? && other.btree? && keys.first(other.columns.length) == other.keys
     end
 
     # A partial index only exists for rows matching its WHERE clause, so it
@@ -69,10 +95,11 @@ module SchemaReaper
     end
   end
 
-  # dependents: views, materialized views and rules on other tables that use
-  # this table, as labels such as "view active_users" or "rule log_to_t on
-  # audit". A table one of them uses is not dead, whatever the application
-  # code says -- and DROP TABLE would fail, or CASCADE them away.
+  # dependents: views, materialized views, rules on other tables and foreign
+  # keys from other tables that use this table, as labels such as "view
+  # active_users", "rule log_to_t on audit" or "foreign key fk_x on orders".
+  # A table one of them uses is not dead, whatever the application code says
+  # -- and DROP TABLE would fail, or CASCADE them away.
   Table = Struct.new(
     :name, :columns, :indexes, :primary_key, :foreign_keys, :foreign_key_constraints, :row_count, :dependents,
     keyword_init: true

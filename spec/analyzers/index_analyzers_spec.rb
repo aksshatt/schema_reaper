@@ -171,6 +171,82 @@ RSpec.describe "index analyzers" do
       expect(findings(described_class, schema)).to be_empty
     end
 
+    describe "NULLS NOT DISTINCT" do
+      # It also allows only one NULL. Dropping it for a plain unique index on
+      # the same column would let a second NULL in.
+      def nulls_case(nnd_name, plain_name, plain_constraint: nil)
+        fake_schema(
+          fake_table("accounts", columns: [{ name: "id" }],
+                                 indexes: [
+                                   { name: nnd_name, columns: %w[code], unique: true, nulls_not_distinct: true },
+                                   { name: plain_name, columns: %w[code], unique: true,
+                                     constraint: plain_constraint }
+                                 ])
+        )
+      end
+
+      it "flags the plain unique index and keeps the NULLS NOT DISTINCT one, whichever sorts first" do
+        expect(findings(described_class, nulls_case("a_nnd", "z_plain")).map(&:index)).to eq(["z_plain"])
+        expect(findings(described_class, nulls_case("z_nnd", "a_plain")).map(&:index)).to eq(["a_plain"])
+      end
+
+      it "flags neither when the plain one backs a constraint" do
+        # The constraint's index can't be dropped, and the NULLS NOT DISTINCT
+        # one is not safe to drop against it.
+        schema = nulls_case("z_nnd", "a_plain_key", plain_constraint: "a_plain_key")
+        expect(findings(described_class, schema)).to be_empty
+      end
+    end
+
+    describe "indexes on the same columns that are not interchangeable" do
+      def pair(first, second)
+        fake_schema(fake_table("t", columns: [{ name: "id" }], indexes: [first, second]))
+      end
+
+      it "never treats a GiST index as a stand-in for a btree" do
+        # A btree on a range column gives sorted output; the GiST index behind
+        # an EXCLUDE constraint does not.
+        schema = pair(
+          { name: "t_period_excl", columns: %w[period], access_method: "gist", constraint: "t_period_excl" },
+          { name: "idx_t_period", columns: %w[period], access_method: "btree" }
+        )
+        expect(findings(described_class, schema)).to be_empty
+      end
+
+      it "keeps indexes whose operator class differs" do
+        # text_pattern_ops serves LIKE 'abc%'; the default opclass does not.
+        schema = pair(
+          { name: "idx_email", columns: %w[email], key_options: ["text_ops default 0"] },
+          { name: "idx_email_pattern", columns: %w[email], key_options: ["text_pattern_ops default 0"] }
+        )
+        expect(findings(described_class, schema)).to be_empty
+      end
+
+      it "keeps an index whose sort direction differs on a wider key" do
+        schema = pair(
+          { name: "idx_a_b", columns: %w[a b], key_options: ["int4_ops 0", "int4_ops 0"] },
+          { name: "idx_a_b_desc", columns: %w[a b], key_options: ["int4_ops 0", "int4_ops 3"] }
+        )
+        expect(findings(described_class, schema)).to be_empty
+      end
+
+      it "still flags an exact duplicate whose options all match" do
+        schema = pair(
+          { name: "idx_one", columns: %w[a], access_method: "gist", key_options: ["range_ops 0"] },
+          { name: "idx_two", columns: %w[a], access_method: "gist", key_options: ["range_ops 0"] }
+        )
+        expect(findings(described_class, schema).map(&:index)).to eq(["idx_two"])
+      end
+
+      it "only treats a btree as covering its leading prefix" do
+        schema = pair(
+          { name: "gist_a", columns: %w[a], access_method: "gist" },
+          { name: "gist_a_b", columns: %w[a b], access_method: "gist" }
+        )
+        expect(findings(described_class, schema)).to be_empty
+      end
+    end
+
     describe "a partial index" do
       it "is never treated as covering another index" do
         # A conditional unique index (e.g. `unique: true, where: "active"`)
