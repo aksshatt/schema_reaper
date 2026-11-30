@@ -43,7 +43,7 @@ module SchemaReaper
   # Hand-built schemas that predate these leave them nil, which compares
   # equal to nil and is treated as a default btree.
   Index = Struct.new(:name, :columns, :unique, :primary, :scans, :partial, :partitioned, :constraint,
-                     :access_method, :key_options, :nulls_not_distinct,
+                     :access_method, :key_options, :nulls_not_distinct, :included_columns,
                      keyword_init: true) do
     # Each key column with its options: two indexes are interchangeable only
     # when these, and the access method, are equal.

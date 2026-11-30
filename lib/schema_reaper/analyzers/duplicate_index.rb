@@ -82,7 +82,8 @@ module SchemaReaper
         unique_peers = peers.select(&:unique)
         candidates = unique_peers.empty? ? peers : unique_peers
         candidates.min_by do |index|
-          [index.constraint_backed? ? 0 : 1, index.nulls_not_distinct ? 0 : 1, index.name]
+          [index.constraint_backed? ? 0 : 1, index.nulls_not_distinct ? 0 : 1,
+           -Array(index.included_columns).size, index.name]
         end
       end
 
@@ -100,6 +101,8 @@ module SchemaReaper
       # if it is NULLS NOT DISTINCT, only for another that is too: dropping
       # it for a plain unique index would let a second NULL in.
       def safe_to_drop?(index, against:)
+        available = against.columns + Array(against.included_columns)
+        return false unless (Array(index.included_columns) - available).empty?
         return true unless index.unique
 
         against.unique && signature(against) == signature(index) &&

@@ -109,13 +109,11 @@ module SchemaReaper
       # Columns come back in index-key order via pg_get_indexdef(indexrelid,
       # column_no, pretty), keyed by column position rather than table attnum
       # so it renders a plain column and an expression uniformly and never
-      # silently drops one. indnkeyatts excludes INCLUDE columns, which are
-      # payload only. partial (indpred IS NOT NULL) lets analyzers refuse to
+      # silently drops one. Positions after indnkeyatts are INCLUDE payload.
+      # partial (indpred IS NOT NULL) lets analyzers refuse to
       # treat a conditional index as if it covered every row. constraint_name
-      # is the PRIMARY KEY / UNIQUE / EXCLUDE constraint the index enforces;
-      # contype keeps out foreign keys, whose conindid is the *referenced*
-      # table's index; matching conrelid first lets the lookup use
-      # pg_constraint's conrelid index, as conindid has none.
+      # is the PRIMARY KEY / UNIQUE / EXCLUDE constraint the index enforces,
+      # or a foreign key that depends on this exact referenced index.
       #
       # key_options is, per key column, what decides whether two indexes on
       # the same columns can stand in for each other: the operator class
@@ -129,22 +127,31 @@ module SchemaReaper
                (ix.indpred IS NOT NULL) AS partial,
                %<scans>s AS scans,
                (SELECT con.conname FROM pg_constraint con
-                WHERE con.conrelid = t.oid AND con.conindid = i.oid AND con.contype IN ('p', 'u', 'x')
+                WHERE con.conindid = i.oid AND
+                      ((con.conrelid = t.oid AND con.contype IN ('p', 'u', 'x')) OR
+                       (con.confrelid = t.oid AND con.contype = 'f'))
                 LIMIT 1) AS constraint_name,
                am.amname AS access_method, %<nulls_not_distinct>s AS nulls_not_distinct,
                array_to_string(
-                 array_agg(pg_get_indexdef(ix.indexrelid, k.ord::int, true) ORDER BY k.ord),
+                 array_agg(pg_get_indexdef(ix.indexrelid, k.ord::int, true) ORDER BY k.ord)
+                   FILTER (WHERE k.ord <= ix.indnkeyatts),
                  '%<separator>s'
                ) AS cols,
                array_to_string(
-                 array_agg(concat_ws(' ', opc.opcname, coll.collname, ix.indoption[k.ord - 1]) ORDER BY k.ord),
+                 array_agg(pg_get_indexdef(ix.indexrelid, k.ord::int, true) ORDER BY k.ord)
+                   FILTER (WHERE k.ord > ix.indnkeyatts),
+                 '%<separator>s'
+               ) AS included_columns,
+               array_to_string(
+                 array_agg(concat_ws(' ', opc.opcname, coll.collname, ix.indoption[k.ord - 1]) ORDER BY k.ord)
+                   FILTER (WHERE k.ord <= ix.indnkeyatts),
                  '%<separator>s'
                ) AS key_options
         FROM pg_class t
-        JOIN pg_index ix ON t.oid = ix.indrelid
+        JOIN pg_index ix ON t.oid = ix.indrelid AND ix.indisvalid
         JOIN pg_class i ON i.oid = ix.indexrelid
         JOIN pg_am am ON am.oid = i.relam
-        JOIN LATERAL generate_series(1, ix.indnkeyatts) AS k(ord) ON TRUE
+        JOIN LATERAL generate_series(1, ix.indnatts) AS k(ord) ON TRUE
         LEFT JOIN pg_opclass opc ON opc.oid = ix.indclass[k.ord - 1]
         LEFT JOIN pg_collation coll ON coll.oid = ix.indcollation[k.ord - 1]
         LEFT JOIN pg_stat_user_indexes s ON s.indexrelid = i.oid
@@ -329,6 +336,7 @@ module SchemaReaper
           name: row["name"], columns: row["cols"].split(COLUMN_SEPARATOR),
           unique: row["unique"] == "t", primary: row["primary"] == "t", partial: row["partial"] == "t",
           scans: row["scans"]&.to_i, partitioned: row["partitioned"] == "t",
+          included_columns: row["included_columns"].to_s.split(COLUMN_SEPARATOR),
           constraint: row["constraint_name"], access_method: row["access_method"],
           key_options: row["key_options"].split(COLUMN_SEPARATOR, -1),
           nulls_not_distinct: row["nulls_not_distinct"] == "t"

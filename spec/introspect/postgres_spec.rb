@@ -501,6 +501,42 @@ RSpec.describe SchemaReaper::Introspect::Postgres do
         ).to eq(%w[0 3])
       end
 
+      def duplicate_indexes(table)
+        SchemaReaper::Analyzers::DuplicateIndex.new(context_for(schema: db)).call
+                                               .select { |finding| finding.table == table }.map(&:index)
+      end
+
+      it "keeps a usable index after a failed concurrent build leaves an invalid unique index" do
+        @conn.exec("CREATE TABLE sr_invalid (code int)")
+        @conn.exec("INSERT INTO sr_invalid VALUES (1), (1)")
+        @conn.exec("CREATE INDEX z_valid ON sr_invalid (code)")
+        expect { @conn.exec("CREATE UNIQUE INDEX CONCURRENTLY a_invalid ON sr_invalid (code)") }
+          .to raise_error(PG::UniqueViolation)
+        expect(duplicate_indexes("sr_invalid")).to be_empty
+      ensure
+        @conn.exec("DROP TABLE IF EXISTS sr_invalid")
+      end
+
+      it "keeps the standalone unique index PostgreSQL chose for a foreign key" do
+        @conn.exec("CREATE TABLE sr_reference (code int)")
+        @conn.exec("CREATE UNIQUE INDEX z_referenced ON sr_reference (code)")
+        @conn.exec("CREATE TABLE sr_referrer (code int REFERENCES sr_reference(code))")
+        @conn.exec("CREATE UNIQUE INDEX a_other ON sr_reference (code)")
+        expect(duplicate_indexes("sr_reference")).to eq(["a_other"])
+      ensure
+        @conn.exec("DROP TABLE IF EXISTS sr_referrer, sr_reference")
+      end
+
+      it "preserves INCLUDE payload across exact and prefix matches" do
+        @conn.exec("CREATE TABLE sr_payload (a int, b int, c int)")
+        @conn.exec("CREATE INDEX a_plain ON sr_payload (a)")
+        @conn.exec("CREATE INDEX z_cover ON sr_payload (a) INCLUDE (c)")
+        @conn.exec("CREATE INDEX wider ON sr_payload (a, b)")
+        expect(duplicate_indexes("sr_payload")).to eq(["a_plain"])
+      ensure
+        @conn.exec("DROP TABLE IF EXISTS sr_payload")
+      end
+
       it "records the access method" do
         expect(index("sr_eq", "sr_eq_email").access_method).to eq("btree")
         expect(index("sr_eq", "sr_eq_a_hash").access_method).to eq("hash")
