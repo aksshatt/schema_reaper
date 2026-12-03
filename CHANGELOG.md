@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [3.0.0] - 2026-12-03
 
 - Generate each column migration in a separate invocation. Pass `--stage drop` after deploying the model change. Generated filenames match the classes Rails loads.
 - Batch PostgreSQL catalog reads across tables. Index checks now account for included columns, access method, validity and composite foreign keys.
