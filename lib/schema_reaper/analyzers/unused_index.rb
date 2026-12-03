@@ -22,7 +22,7 @@ module SchemaReaper
 
       def unused_in(table)
         table.indexes.filter_map do |ix|
-          next if ix.primary || ix.unique # keep constraint-backing indexes
+          next if ix.primary || ix.unique || ix.protected || ix.valid == false # keep constraint-backing indexes
           next if ix.scans.nil? # no stats available
           next unless ix.scans.zero?
 

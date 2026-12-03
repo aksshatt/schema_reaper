@@ -22,15 +22,21 @@ module SchemaReaper
       # Comparing WHERE clauses for implication is out of scope here, and a
       # wrong guess in either direction is a real index gone from production.
       def dupes_in(table)
-        non_pk = table.indexes.reject { |index| index.primary || index.partial? }
-        by_columns = non_pk.group_by(&:columns)
-        non_pk.filter_map { |index| finding_for(table, index, non_pk, by_columns) }
+        candidates = table.indexes.select { |ix| !ix.primary && ix.usable_btree? }
+        survivors = []
+        candidates.sort_by { |ix| [-ix.columns.size, ix.unique ? 0 : 1, -Array(ix.included).size, ix.name] }
+                  .filter_map do |index|
+          covering = survivors.find { |ix| ix.covers?(index) && safe_to_drop?(index, against: ix) }
+          if covering && !index.protected
+            finding_for(table, index, covering)
+          else
+            survivors << index
+            nil
+          end
+        end
       end
 
-      def finding_for(table, index, non_pk, by_columns)
-        covering = covering_for(index, non_pk, by_columns)
-        return unless covering
-
+      def finding_for(table, index, covering)
         finding(
           type: :duplicate_index,
           table: table.name,
@@ -44,43 +50,13 @@ module SchemaReaper
         )
       end
 
-      # Two indexes with the same column list have no natural wider/narrower
-      # direction, so comparing them pairwise would have each flag the other --
-      # applying both suggested fixes would then drop the column pair
-      # entirely. Instead, one designated survivor per exact-column group is
-      # chosen once; every other member of the group is redundant against it,
-      # and the survivor itself is only checked against a genuinely wider
-      # prefix elsewhere on the table.
-      def covering_for(index, non_pk, by_columns)
-        peers = by_columns[index.columns]
-        return prefix_covering_for(index, non_pk) if peers.size == 1
-
-        survivor = survivor_of(peers)
-        return survivor unless survivor == index
-
-        prefix_covering_for(index, non_pk)
-      end
-
-      # Keep a unique index over a non-unique one -- it enforces a guarantee
-      # the others don't -- breaking further ties by name for a stable,
-      # order-independent choice.
-      def survivor_of(peers)
-        unique_peers = peers.select(&:unique)
-        (unique_peers.empty? ? peers : unique_peers).min_by(&:name)
-      end
-
-      def prefix_covering_for(index, non_pk)
-        non_pk.find do |o|
-          o != index && o.columns != index.columns && o.covers?(index) && safe_to_drop?(index, against: o)
-        end
-      end
-
       # A wider index does not make a narrower prefix unique: unique (a, b)
       # says nothing about whether a alone is unique. So a unique index is
       # only safe to drop in favour of another index that is itself unique on
       # that exact same column list -- never a merely-wider or non-unique one.
       def safe_to_drop?(index, against:)
-        !index.unique || (against.unique && against.columns == index.columns)
+        !index.unique || (against.unique && against.columns == index.columns &&
+          !!index.nulls_not_distinct == !!against.nulls_not_distinct)
       end
 
       def evidence_for(index, covering)

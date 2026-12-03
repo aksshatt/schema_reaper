@@ -19,6 +19,7 @@ RSpec.describe SchemaReaper::Introspect::Postgres do
     before { require "pg" }
 
     def introspector_with(conn)
+      allow(conn).to receive(:finished?).and_return(false)
       allow(PG).to receive(:connect).and_return(conn)
       described_class.new("postgres://fake")
     end
@@ -32,12 +33,12 @@ RSpec.describe SchemaReaper::Introspect::Postgres do
         .to raise_error(SchemaReaper::Error, /query against the database failed/)
     end
 
-    it "still falls back to nil when primary_key_for's query fails, now that exec wraps the error" do
-      conn = instance_double(PG::Connection)
-      allow(conn).to receive(:exec_params).and_raise(PG::Error, "no such relation")
-      introspector = introspector_with(conn)
+    it "closes the connection when introspection fails" do
+      conn = instance_double(PG::Connection, close: nil)
+      allow(conn).to receive(:exec).and_raise(PG::Error, "read failed")
 
-      expect(introspector.send(:primary_key_for, "public", "ghost_table")).to be_nil
+      expect { introspector_with(conn).call }.to raise_error(SchemaReaper::Error, /read failed/)
+      expect(conn).to have_received(:close)
     end
 
     it "wraps a real connection failure as SchemaReaper::Error, not a raw PG::ConnectionBad" do
@@ -210,6 +211,40 @@ RSpec.describe SchemaReaper::Introspect::Postgres do
     # Same table name in two schemas, each with a same-named FK constraint and
     # a different row count -- the shape that made unqualified lookups mix
     # them up.
+    describe "index coverage" do
+      before(:all) do
+        @conn.exec(<<~SQL)
+          CREATE TABLE sr_index_parent (tenant_id int, code int, PRIMARY KEY (tenant_id, code));
+          CREATE TABLE sr_index_child (tenant_id int, code int, label text, archived boolean, owner_id int,
+            FOREIGN KEY (tenant_id, code) REFERENCES sr_index_parent);
+          CREATE INDEX sr_a_label ON sr_index_child (label);
+          CREATE INDEX sr_z_cover ON sr_index_child (label) INCLUDE (archived);
+          CREATE INDEX sr_hash ON sr_index_child USING hash (label);
+          CREATE INDEX sr_partial ON sr_index_child (owner_id) WHERE archived IS FALSE;
+        SQL
+      end
+
+      after(:all) { @conn.exec("DROP TABLE IF EXISTS sr_index_child, sr_index_parent") }
+
+      def child_findings(analyzer)
+        db = described_class.new(db_url).call
+        analyzer.new(context_for(schema: db)).call.select { |f| f.table == "sr_index_child" }
+      end
+
+      it "keeps the covering and hash indexes and identifies the redundant plain B-tree" do
+        expect(child_findings(SchemaReaper::Analyzers::DuplicateIndex).map(&:index)).to eq(["sr_a_label"])
+      end
+
+      it "evaluates a composite FK as a tuple and excludes an unrelated partial index" do
+        analyzer = SchemaReaper::Analyzers::MissingFkIndex
+        expect(child_findings(analyzer).map(&:column)).to contain_exactly("tenant_id,code", "owner_id")
+        @conn.exec("CREATE INDEX sr_child_fk ON sr_index_child (code, tenant_id)")
+        expect(child_findings(analyzer).map(&:column)).to contain_exactly("owner_id")
+      ensure
+        @conn.exec("DROP INDEX IF EXISTS sr_child_fk")
+      end
+    end
+
     describe "schema qualification" do
       before(:all) do
         @conn.exec(<<~SQL)

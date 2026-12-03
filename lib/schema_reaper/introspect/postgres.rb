@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "json"
+
 module SchemaReaper
   # Reads a live database's schema and statistics. PostgreSQL only for now.
   module Introspect
@@ -26,12 +28,6 @@ module SchemaReaper
                "database_url: in .schema_reaper.yml; the DATABASE_URL env var; config/database.yml " \
                "for RAILS_ENV (default: development, Postgres only)."
 
-      # A record separator that cannot appear inside a plain identifier and is
-      # exceedingly unlikely inside an expression, so splitting the aggregated
-      # column list back apart in Ruby cannot be fooled by a comma the
-      # expression itself contains: COALESCE(a, b), ROUND(x, 2), etc.
-      COLUMN_SEPARATOR = 31.chr
-
       # Ceiling of each integer column type, for the sequence-exhaustion check:
       # a bigint sequence feeding an integer column overflows at the column's
       # limit, not the sequence's.
@@ -51,15 +47,22 @@ module SchemaReaper
         raise Error, NO_URL if url.nil? || url.empty?
 
         @schemas = Array(schemas)
+        @url = url
         @conn = connect(url)
       end
 
       def call
-        DatabaseSchema.new(
-          tables: table_refs.map { |ns, name| build_table(ns, name) },
-          index_scan_total: index_scan_total,
-          sequences: sequences
-        )
+        exec("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        schema = read_schema
+        exec("COMMIT")
+        schema.sequences = sequences
+        schema
+      ensure
+        close
+      end
+
+      def close
+        @conn.close unless @conn.finished?
       end
 
       # Health facts for `schema_reaper doctor`, separate from #call so a scan
@@ -76,6 +79,28 @@ module SchemaReaper
       end
 
       private
+
+      def read_schema
+        tables = read_tables
+        columns.each { |row| tables[table_key(row)]&.columns&.push(build_column(row)) }
+        attach_indexes(tables)
+        foreign_keys.each do |row|
+          table = tables.fetch(table_key(row))
+          fk = build_foreign_key(row)
+          table.foreign_key_constraints << fk
+          table.foreign_keys |= fk.columns
+        end
+        DatabaseSchema.new(tables: tables.values, index_scan_total: index_scan_total)
+      end
+
+      def attach_indexes(tables)
+        indexes.each do |row|
+          table = tables.fetch(table_key(row))
+          index = build_index(row)
+          table.indexes << index
+          table.primary_key = index.key_names if index.primary
+        end
+      end
 
       def never_analyzed
         exec(<<~SQL, [pg_array(@schemas)]).map { |r| self.class.display_name(r["schemaname"], r["relname"]) }
@@ -106,79 +131,74 @@ module SchemaReaper
       # partitioned parent, so reporting `events_2026_01` as an unreferenced
       # table would be wrong. The parent's row count and index usage are
       # rolled up from its partitions instead.
-      def table_refs
-        exec(<<~SQL, [pg_array(@schemas)]).map { |r| [r["schemaname"], r["tablename"]] }
-          SELECT n.nspname AS schemaname, c.relname AS tablename
-          FROM pg_class c
-          JOIN pg_namespace n ON n.oid = c.relnamespace
-          WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition AND n.nspname = ANY($1::text[])
-          ORDER BY n.nspname = 'public' DESC, n.nspname, c.relname
+      def read_tables
+        rows = exec(<<~SQL, [pg_array(@schemas)])
+          SELECT n.nspname, t.relname, #{row_count_sql} AS rows
+          FROM pg_class t JOIN pg_namespace n ON n.oid = t.relnamespace
+          WHERE #{table_filter}
+          ORDER BY n.nspname = 'public' DESC, n.nspname, t.relname
         SQL
-      end
-
-      def build_table(namespace, name)
-        fks = foreign_key_constraints_for(namespace, name)
-        Table.new(
-          name: self.class.display_name(namespace, name),
-          columns: columns_for(namespace, name),
-          indexes: indexes_for(namespace, name),
-          primary_key: primary_key_for(namespace, name),
-          foreign_keys: fks.flat_map(&:columns).uniq,
-          foreign_key_constraints: fks,
-          row_count: row_count_for(namespace, name)
-        )
-      end
-
-      def columns_for(namespace, table)
-        stats = column_stats_for(namespace, table)
-        exec(<<~SQL, [namespace, table]).map do |r|
-          SELECT column_name, data_type, is_nullable, column_default
-          FROM information_schema.columns
-          WHERE table_schema = $1 AND table_name = $2
-          ORDER BY ordinal_position
-        SQL
-          s = stats[r["column_name"]] || {}
-          Column.new(
-            name: r["column_name"],
-            sql_type: r["data_type"],
-            null: r["is_nullable"] == "YES",
-            default: r["column_default"],
-            bytes: measured_bytes(s) || AVG_TYPE_BYTES.fetch(r["data_type"], 16),
-            null_fraction: s[:null_frac],
-            distinct_values: s[:n_distinct]
-          )
+        rows.to_h do |row|
+          name = table_key(row)
+          count = row["rows"]&.to_f
+          [name, Table.new(name: name, row_count: count && count >= 0 ? count.round : nil,
+                           columns: [], indexes: [], primary_key: [], foreign_keys: [], foreign_key_constraints: [])]
         end
+      end
+
+      def table_key(row)
+        self.class.display_name(row.fetch("nspname"), row.fetch("relname"))
+      end
+
+      def table_filter
+        "t.relkind IN ('r', 'p') AND NOT t.relispartition AND n.nspname = ANY($1::text[])"
+      end
+
+      def row_count_sql
+        return "t.reltuples" unless pg12?
+
+        <<~SQL.strip
+          CASE WHEN t.relkind = 'p' THEN (
+            SELECT CASE WHEN min(c.reltuples) >= 0 THEN sum(c.reltuples::float8) END
+            FROM pg_partition_tree(t.oid) pt JOIN pg_class c ON c.oid = pt.relid WHERE pt.isleaf
+          ) ELSE t.reltuples END
+        SQL
+      end
+
+      def columns
+        exec(<<~SQL, [pg_array(@schemas)])
+          SELECT c.table_schema AS nspname, c.table_name AS relname, c.column_name, c.data_type,
+                 c.is_nullable, c.column_default, s.null_frac, s.n_distinct, s.avg_width
+          FROM information_schema.columns c
+          LEFT JOIN (
+            SELECT DISTINCT ON (schemaname, tablename, attname) schemaname, tablename, attname,
+                   null_frac, n_distinct, avg_width
+            FROM pg_stats WHERE schemaname = ANY($1::text[])
+            ORDER BY schemaname, tablename, attname, inherited
+          ) s ON (s.schemaname, s.tablename, s.attname) = (c.table_schema, c.table_name, c.column_name)
+          WHERE c.table_schema = ANY($1::text[])
+          ORDER BY c.table_schema, c.table_name, c.ordinal_position
+        SQL
+      end
+
+      def build_column(row)
+        distinct = row["n_distinct"]&.to_f
+        nulls = row["null_frac"]&.to_f
+        width = row["avg_width"]&.to_i
+        Column.new(name: row["column_name"], sql_type: row["data_type"], null: row["is_nullable"] == "YES",
+                   default: row["column_default"], null_fraction: nulls,
+                   distinct_values: distinct && distinct >= 0 ? distinct.round : nil,
+                   bytes: measured_bytes(nulls, width) || AVG_TYPE_BYTES.fetch(row["data_type"], 16))
       end
 
       # avg_width covers non-null values only, and a NULL takes no space in
       # the row (just its bit in the null bitmap), so scale by the share of
       # rows that actually hold a value.
-      def measured_bytes(stats)
-        return 0 if stats[:null_frac].to_f >= 1.0 # all NULL: only the null-bitmap bit, avg_width 0
-        return nil unless stats[:avg_width]
+      def measured_bytes(nulls, width)
+        return 0 if nulls.to_f >= 1
+        return unless width&.positive?
 
-        (stats[:avg_width] * (1.0 - stats[:null_frac].to_f)).round
-      end
-
-      # pg_stats.n_distinct: >= 0 is an absolute count, < 0 is a ratio of rows.
-      # avg_width is the measured average stored width of the non-null values,
-      # far closer to reality than a per-type guess for text/jsonb/arrays.
-      def column_stats_for(namespace, table)
-        exec(<<~SQL, [namespace, table]).each_with_object({}) do |r, h|
-          SELECT attname, null_frac, n_distinct, avg_width
-          FROM pg_stats WHERE schemaname = $1 AND tablename = $2
-          -- later rows win below: a plain row (inherited = false) beats an inherited one, and a
-          -- partitioned parent, which only has inherited rows, still gets those
-          ORDER BY inherited DESC
-        SQL
-          nd = r["n_distinct"].to_f
-          width = r["avg_width"]&.to_i
-          h[r["attname"]] = {
-            null_frac: r["null_frac"].to_f,
-            n_distinct: nd >= 0 ? nd.round : nil,
-            avg_width: width&.positive? ? width : nil
-          }
-        end
+        (width * (1 - nulls.to_f)).round
       end
 
       # A partitioned parent's index (relkind 'I') is never scanned itself --
@@ -191,74 +211,68 @@ module SchemaReaper
       # silently drops one. indnkeyatts excludes INCLUDE columns, which are
       # payload only. partial (indpred IS NOT NULL) lets analyzers refuse to
       # treat a conditional index as if it covered every row.
-      def indexes_for(namespace, table)
-        exec(<<~SQL, [namespace, table]).map do |r|
-          SELECT i.relname AS name, (i.relkind = 'I') AS partitioned,
-                 ix.indisunique AS "unique", ix.indisprimary AS "primary",
-                 (ix.indpred IS NOT NULL) AS partial,
-                 #{partitioned_index_scans_sql} AS scans,
-                 array_to_string(
-                   array_agg(pg_get_indexdef(ix.indexrelid, k.ord::int, true) ORDER BY k.ord),
-                   '#{COLUMN_SEPARATOR}'
-                 ) AS cols
-          FROM pg_class t
-          JOIN pg_index ix ON t.oid = ix.indrelid
-          JOIN pg_class i ON i.oid = ix.indexrelid
-          JOIN LATERAL generate_series(1, ix.indnkeyatts) AS k(ord) ON TRUE
+      def indexes
+        nkeys = version_num >= 110_000 ? "ix.indnkeyatts" : "ix.indnatts"
+        exec(<<~SQL, [pg_array(@schemas)])
+          SELECT n.nspname, t.relname, i.relname AS name, (i.relkind = 'I') AS partitioned,
+                 ix.indisunique AS "unique", ix.indisprimary AS "primary", am.amname, ix.indisvalid,
+                 (ix.indpred IS NOT NULL) AS partial, #{partitioned_index_scans_sql} AS scans,
+                 ix.indisreplident OR ix.indisclustered OR EXISTS (
+                   SELECT 1 FROM pg_constraint c WHERE c.conindid = i.oid
+                 ) AS protected, #{version_num >= 150_000 ? "ix.indnullsnotdistinct" : "false"} AS indnullsnotdistinct,
+                 keys.*
+          FROM pg_class t JOIN pg_namespace n ON n.oid = t.relnamespace
+          JOIN pg_index ix ON t.oid = ix.indrelid JOIN pg_class i ON i.oid = ix.indexrelid
+          JOIN pg_am am ON am.oid = i.relam
+          #{index_keys_sql(nkeys)}
           LEFT JOIN pg_stat_user_indexes s ON s.indexrelid = i.oid
-          WHERE t.relnamespace = $1::regnamespace AND t.relname = $2
-          GROUP BY i.oid, i.relname, i.relkind, ix.indisunique, ix.indisprimary, ix.indpred, s.idx_scan
+          WHERE #{table_filter} ORDER BY n.nspname, t.relname, i.relname
         SQL
-          build_index(r)
-        end
+      end
+
+      def index_keys_sql(nkeys)
+        <<~SQL.strip
+          CROSS JOIN LATERAL (
+            SELECT json_agg(pg_get_indexdef(i.oid, k+1, true) ORDER BY k) FILTER (WHERE k < #{nkeys}) AS cols,
+                   json_agg(a.attname ORDER BY k) FILTER (WHERE k < #{nkeys}) AS key_names,
+                   json_agg(a.attname ORDER BY k) FILTER (WHERE k >= #{nkeys}) AS included,
+                   json_agg(ARRAY[ix.indclass[k]::text, ix.indcollation[k]::text, ix.indoption[k]::text] ORDER BY k)
+                     FILTER (WHERE k < #{nkeys}) AS semantics
+            FROM generate_series(0, ix.indnatts-1) k
+            LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ix.indkey[k]
+          ) keys
+        SQL
       end
 
       def build_index(row)
-        Index.new(
-          name: row["name"], columns: row["cols"].split(COLUMN_SEPARATOR),
-          unique: row["unique"] == "t", primary: row["primary"] == "t", partial: row["partial"] == "t",
-          scans: row["scans"]&.to_i, partitioned: row["partitioned"] == "t"
-        )
-      end
-
-      # Every primary-key column, in key order. A composite key needs the whole
-      # list: returning one arbitrary column leaves the rest looking like
-      # ordinary columns to the analyzers. The relation is resolved by schema
-      # and name rather than a ::regclass cast, which would follow search_path.
-      def primary_key_for(namespace, table)
-        exec(<<~SQL, [namespace, table]).map { |r| r["attname"] }
-          SELECT a.attname
-          FROM pg_index i
-          JOIN pg_class t ON t.oid = i.indrelid
-          JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) ON TRUE
-          JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
-          WHERE t.relnamespace = $1::regnamespace AND t.relname = $2 AND i.indisprimary
-          ORDER BY k.ord
-        SQL
-      rescue Error, PG::Error
-        nil
+        Index.new(name: row["name"], columns: JSON.parse(row["cols"]), key_names: JSON.parse(row["key_names"]),
+                  included: JSON.parse(row["included"] || "[]"), semantics: JSON.parse(row["semantics"]),
+                  access_method: row["amname"], valid: row["indisvalid"] == "t", protected: row["protected"] == "t",
+                  nulls_not_distinct: row["indnullsnotdistinct"] == "t", unique: row["unique"] == "t",
+                  primary: row["primary"] == "t", partial: row["partial"] == "t",
+                  scans: row["scans"]&.to_i, partitioned: row["partitioned"] == "t")
       end
 
       # Read from pg_constraint rather than information_schema: constraint
       # names are only unique per table, so joining key_column_usage on the
       # name alone mixes up two tables' same-named constraints. conkey keeps
       # a composite key's columns together and in order.
-      def foreign_key_constraints_for(namespace, table)
-        exec(<<~SQL, [namespace, table]).map { |r| build_foreign_key(r) }
-          SELECT c.conname AS name,
-                 array_to_string(array_agg(a.attname ORDER BY k.ord), ',') AS cols,
+      def foreign_keys
+        exec(<<~SQL, [pg_array(@schemas)])
+          SELECT n.nspname, t.relname, c.conname AS name,
+                 json_agg(a.attname ORDER BY k.ord) AS cols,
                  rn.nspname AS ref_schema, rt.relname AS ref_table,
                  c.confkey::text AS ref_key, c.confupdtype, c.confdeltype, c.confmatchtype,
                  c.condeferrable, c.condeferred, c.convalidated
           FROM pg_constraint c
-          JOIN pg_class t ON t.oid = c.conrelid
+          JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace n ON n.oid = t.relnamespace
           JOIN pg_class rt ON rt.oid = c.confrelid
           JOIN pg_namespace rn ON rn.oid = rt.relnamespace
           JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord) ON TRUE
           JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
-          WHERE c.contype = 'f' AND t.relnamespace = $1::regnamespace AND t.relname = $2
+          WHERE c.contype = 'f' AND #{table_filter}
             #{"AND c.conparentid = 0" if version_num >= 110_000}
-          GROUP BY c.conname, rn.nspname, rt.relname, c.confkey, c.confupdtype, c.confdeltype,
+          GROUP BY n.nspname, t.relname, c.conname, rn.nspname, rt.relname, c.confkey, c.confupdtype, c.confdeltype,
                    c.confmatchtype, c.condeferrable, c.condeferred, c.convalidated
           ORDER BY c.conname
         SQL
@@ -266,7 +280,7 @@ module SchemaReaper
 
       def build_foreign_key(row)
         ForeignKey.new(
-          name: row["name"], columns: row["cols"].split(","),
+          name: row["name"], columns: JSON.parse(row["cols"]),
           references: self.class.display_name(row["ref_schema"], row["ref_table"]),
           # Everything that changes what the constraint does. Two FKs are
           # only interchangeable when all of it matches.
@@ -274,32 +288,6 @@ module SchemaReaper
                       row["condeferrable"], row["condeferred"]].join(":"),
           validated: row["convalidated"] == "t"
         )
-      end
-
-      # pg_class.reltuples is an estimate maintained by ANALYZE/VACUUM. On
-      # PostgreSQL 14+ it is -1 for a relation that has never been analysed,
-      # which is "unknown", not "minus one row". Map anything negative to nil so
-      # analyzers treat the count as unavailable.
-      # A partitioned parent holds no rows itself: sum its leaf partitions,
-      # and treat the count as unknown if any leaf is unanalysed.
-      def row_count_for(namespace, table)
-        return legacy_row_count_for(namespace, table) unless pg12?
-
-        rows = exec(<<~SQL, [namespace, table])
-          SELECT leaf.reltuples
-          FROM pg_class t
-          JOIN LATERAL (
-            SELECT c.reltuples FROM pg_partition_tree(t.oid) pt JOIN pg_class c ON c.oid = pt.relid
-            WHERE t.relkind = 'p' AND pt.isleaf
-            UNION ALL
-            SELECT t.reltuples WHERE t.relkind = 'r'
-          ) leaf ON TRUE
-          WHERE t.relnamespace = $1::regnamespace AND t.relname = $2
-        SQL
-        counts = rows.map { |r| r["reltuples"].to_f }
-        return nil if counts.empty? || counts.any?(&:negative?)
-
-        counts.sum.round
       end
 
       # A CYCLE sequence wraps instead of running out, and a descending one
@@ -315,7 +303,8 @@ module SchemaReaper
                  tn.nspname AS table_schema, t.relname AS table_name, a.attname AS column_name,
                  format_type(a.atttypid, NULL) AS column_type
           FROM pg_sequences s
-          JOIN pg_class sc ON sc.relname = s.sequencename AND sc.relnamespace = s.schemaname::regnamespace
+          JOIN pg_namespace sn ON sn.nspname = s.schemaname
+          JOIN pg_class sc ON sc.relname = s.sequencename AND sc.relnamespace = sn.oid
           JOIN pg_depend d ON d.objid = sc.oid AND d.classid = 'pg_class'::regclass
                           AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i')
           JOIN pg_class t ON t.oid = d.refobjid
@@ -325,7 +314,7 @@ module SchemaReaper
             AND NOT s.cycle AND s.increment_by > 0
         SQL
       rescue Error
-        [] # PG < 10 has no pg_sequences, or no privilege: skip, never fail the scan
+        [] # Sequence diagnostics are optional for restricted monitoring roles.
       end
 
       def build_sequence(row)
@@ -361,18 +350,12 @@ module SchemaReaper
         SQL
       end
 
-      def legacy_row_count_for(namespace, table)
-        raw = exec(<<~SQL, [namespace, table]).first&.fetch("reltuples")&.to_f
-          SELECT reltuples FROM pg_class WHERE relnamespace = $1::regnamespace AND relname = $2
-        SQL
-        raw.nil? || raw.negative? ? nil : raw.round
-      end
-
       def pg_array(values)
         PG::TextEncoder::Array.new.encode(values)
       end
 
       def exec(sql, params = nil)
+        @conn = connect(@url) if @conn.finished?
         (params ? @conn.exec_params(sql, params) : @conn.exec(sql)).to_a
       rescue PG::Error => e
         raise Error, "query against the database failed: #{e.message.strip}"

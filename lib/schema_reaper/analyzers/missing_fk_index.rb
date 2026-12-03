@@ -31,17 +31,29 @@ module SchemaReaper
       private
 
       def missing_in(table)
-        fk_columns(table).filter_map do |col|
+        composite = table.foreign_key_constraints.map(&:columns).uniq.select { |cols| cols.size > 1 }
+        singles = table.foreign_key_constraints.map(&:columns).select(&:one?).flatten
+        remaining = fk_columns(table) - (composite.flatten - singles)
+        composite.filter_map { |cols| missing_composite(table, cols) } + missing_singles(table, remaining)
+      end
+
+      def missing_composite(table, cols)
+        return if cols.any? { |col| ignored_column?(col) || empty_column?(table, col) }
+        return if indexed?(table, cols)
+
+        finding(type: :missing_fk_index, table: table.name, column: cols.join(","), severity: :medium,
+                confidence: CONSTRAINT_CONFIDENCE, bytes_per_row: 0,
+                evidence: ["declared foreign key (#{cols.join(", ")}) has no covering index"],
+                suggested_fix: "add_index #{sym(table.name)}, #{cols.map(&:to_sym).inspect}")
+      end
+
+      def missing_singles(table, columns)
+        columns.filter_map do |col|
           next if ignored_column?(col)
 
-          type_col = polymorphic_type_for(table, col)
+          type_col = polymorphic_type_for(table, col) unless table.foreign_keys.include?(col)
 
-          # A bare index on the id alone doesn't cover a polymorphic pair --
-          # only the composite (type, id) index satisfies it. Check that
-          # instead of the generic `indexed?`, or a bare id-only index would
-          # wrongly suppress this finding.
-          covered = type_col ? polymorphic_indexed?(table, type_col, col) : indexed?(table, col)
-          next if covered
+          next if indexed?(table, [type_col, col].compact)
           next if empty_column?(table, col) # never advise indexing a column with no data
 
           finding_for(table, col, type_col, declared: table.foreign_keys.include?(col))
@@ -130,8 +142,14 @@ module SchemaReaper
         @table_names ||= schema.tables.to_set(&:name)
       end
 
-      def indexed?(table, col)
-        table.indexes.any? { |ix| ix.columns.first == col }
+      def indexed?(table, columns)
+        table.indexes.any? do |ix|
+          next false unless ix.valid != false && !ix.partial?
+          next false unless ix.usable_btree? || (ix.access_method == "hash" && columns.one?)
+
+          leading = (ix.key_names || ix.columns).first(columns.size)
+          leading.size == columns.size && (columns - leading).empty?
+        end
       end
 
       # The `*_type` column paired with a polymorphic `*_id`, when present.
@@ -140,12 +158,6 @@ module SchemaReaper
 
         type_col = "#{col[0..-4]}_type"
         table.column_names.include?(type_col) ? type_col : nil
-      end
-
-      # Rails writes these as add_index :table, %i[thing_type thing_id], so the
-      # pair leads the index; trailing columns (version, name, ...) are fine.
-      def polymorphic_indexed?(table, type_col, id_col)
-        table.indexes.any? { |ix| ix.columns.first(2) == [type_col, id_col] }
       end
     end
   end

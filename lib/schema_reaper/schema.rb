@@ -21,9 +21,17 @@ module SchemaReaper
 
   # partitioned: an index on a partitioned parent (relkind 'I'). PostgreSQL
   # cannot DROP one CONCURRENTLY, so removal advice differs.
-  Index = Struct.new(:name, :columns, :unique, :primary, :scans, :partial, :partitioned, keyword_init: true) do
+  Index = Struct.new(:name, :columns, :unique, :primary, :scans, :partial, :partitioned, :included, :key_names,
+                     :access_method, :valid, :protected, :semantics, :nulls_not_distinct, keyword_init: true) do
     def covers?(other)
-      columns.first(other.columns.length) == other.columns
+      length = other.columns.length
+      usable_btree? && other.usable_btree? && columns.first(length) == other.columns &&
+        Array(semantics).first(length) == Array(other.semantics) &&
+        (Array(other.included) - columns - Array(included)).empty?
+    end
+
+    def usable_btree?
+      valid != false && !partial? && (access_method.nil? || access_method == "btree")
     end
 
     # A partial index only exists for rows matching its WHERE clause, so it

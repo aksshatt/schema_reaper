@@ -65,6 +65,8 @@ module SchemaReaper
       end
     rescue Error => e
       fail_check("database", e.message)
+    ensure
+      intro&.close unless @introspector
     end
 
     def check_stats_reset(reset_at)
