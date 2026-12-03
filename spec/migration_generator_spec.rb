@@ -2,28 +2,31 @@
 
 require "tmpdir"
 require "active_record"
+require "active_record/migration"
 
 RSpec.describe SchemaReaper::MigrationGenerator do
-  it "writes two syntactically valid, distinct migration files" do
+  def migrations_in(dir)
+    # Newer Rails defaults these collaborators from a connection pool. File
+    # discovery and class loading use neither one.
+    context = ActiveRecord::MigrationContext
+    args = [dir, Object.new]
+    args << Object.new if context.method_defined?(:internal_metadata)
+    context.new(*args).migrations
+  end
+
+  it "loads each column stage through Rails in separate invocations" do
     Dir.mktmpdir do |dir|
-      paths = described_class.new(table: "users", column: "legacy_api_token", dir: dir).call
+      args = { table: "billing.users", column: "legacy_api_token", dir: dir }
+      ignore = described_class.new(**args).call.fetch(0)
+      expect(Dir.children(dir)).to eq([File.basename(ignore)])
+      expect(File.read(ignore)).to include("ignored_columns")
+      drop = described_class.new(**args, stage: :drop).call.fetch(0)
+      expect(File.read(drop)).to include('remove_column :"billing.users", :legacy_api_token')
 
-      expect(paths.size).to eq(2)
-      expect(paths.uniq).to eq(paths) # distinct timestamps
-
-      ignore, drop = paths.sort
-      ignore_src = File.read(ignore)
-      drop_src = File.read(drop)
-
-      expect(RubyVM::InstructionSequence.compile(ignore_src)).to be_a(RubyVM::InstructionSequence)
-      expect(RubyVM::InstructionSequence.compile(drop_src)).to be_a(RubyVM::InstructionSequence)
-
-      expect(ignore_src).to include("class IgnoreUsersLegacyApiTokenColumn")
-      expect(ignore_src).to include("%w[legacy_api_token]")
-      expect(ignore_src).not_to include(" \\\n") # no fragile line-continuation in output
-
-      expect(drop_src).to include("remove_column :users, :legacy_api_token")
-      expect(drop_src).to include("ActiveRecord::IrreversibleMigration")
+      migrations = migrations_in(dir)
+      expect(migrations.map(&:version).uniq.size).to eq(2)
+      names = migrations.map { |m| m.send(:migration).class.name }
+      expect(names).to eq(%w[IgnoreBillingUsersLegacyApiToken DropBillingUsersLegacyApiToken])
     end
   end
 
@@ -50,6 +53,7 @@ RSpec.describe SchemaReaper::MigrationGenerator do
         src = File.read(paths.first)
 
         expect(paths.size).to eq(1)
+        expect(migrations_in(dir).first.send(:migration).class.name).to eq("RemoveIndexUsersOnEmail")
         expect(RubyVM::InstructionSequence.compile(src)).to be_a(RubyVM::InstructionSequence)
         expect(src).to include("disable_ddl_transaction!")
         expect(src).to include("remove_index :users, name: :index_users_on_email, algorithm: :concurrently")
@@ -66,7 +70,8 @@ RSpec.describe SchemaReaper::MigrationGenerator do
         expect(File.basename(path)).to end_with("_drop_billing_invoices.rb")
         expect(RubyVM::InstructionSequence.compile(src)).to be_a(RubyVM::InstructionSequence)
         expect(src).to include('drop_table :"billing.invoices"')
-        expect(src).to include("class DropBillingInvoicesTable")
+        expect(migrations_in(dir).first.send(:migration).class.name)
+          .to eq("DropBillingInvoices")
         expect(src).to include("ActiveRecord::IrreversibleMigration")
       end
     end

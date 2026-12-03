@@ -3,21 +3,14 @@
 require "fileutils"
 
 module SchemaReaper
-  # Emits removal migrations: a two-step pair for a dead column (ignore, then
-  # drop), or a single migration for an index (index:) or a whole table (no
-  # column: and no index:).
+  # Generates one migration per invocation so a normal deploy cannot apply both column stages.
   class MigrationGenerator
-    # Enough of Rails' inflector for table names in this comment text -- a
-    # wrong guess doesn't break anything functional, just reads oddly.
-    SINGULAR_RULES = [
-      [/ies\z/, "y"],               # activities -> activity
-      [/(ss|sh|ch|x|z)es\z/, '\1'], # addresses  -> address, boxes -> box
-      [/s\z/, ""]                   # employees  -> employee
-    ].freeze
-
-    def initialize(table:, column: nil, index: nil, dir: "db/migrate")
+    def initialize(table:, column: nil, index: nil, dir: "db/migrate", stage: nil)
       raise ArgumentError, "pass column: or index:, not both" if column && index
+      raise ArgumentError, "stage requires a column" if stage && !column
+      raise ArgumentError, "stage must be ignore or drop" unless [nil, "ignore", "drop"].include?(stage&.to_s)
 
+      @stage = stage&.to_s
       @table = table
       @column = column
       @index = index
@@ -29,7 +22,7 @@ module SchemaReaper
       return [drop_index] if @index
       return [drop_table] unless @column
 
-      [stage_one, stage_two]
+      [@stage == "drop" ? stage_two : stage_one]
     end
 
     private
@@ -41,18 +34,19 @@ module SchemaReaper
     # than guessing at the index's definition; recreate it from db/schema.rb.
     def drop_index
       down_msg = "recreate #{@index} on :#{@table} from db/schema.rb if you need it back"
-      write "remove_#{@index}", <<~RUBY
+      slug = migration_slug("remove", @index)
+      write slug, <<~RUBY
         # frozen_string_literal: true
 
-        # Removes #{@index} -- concurrently, so writes to #{@table} are not
+        # Removes #{@index.dump} concurrently, so writes to #{@table.dump} are not
         # blocked, unless it is a partitioned index, which PostgreSQL can only
         # drop with a lock on the table and every partition.
-        class Remove#{camelize(@index)} < ActiveRecord::Migration[#{migration_version}]
+        class #{class_name(slug)} < ActiveRecord::Migration[#{migration_version}]
           disable_ddl_transaction!
 
           def up
             if partitioned_index?
-              say "#{@index} is a partitioned index: dropping it without CONCURRENTLY (locks #{@table})"
+              say #{"Partitioned index #{@index}: dropping it without CONCURRENTLY (locks #{@table})".inspect}
               remove_index #{@table.to_sym.inspect}, name: #{@index.to_sym.inspect}, if_exists: true
             else
               remove_index #{@table.to_sym.inspect}, name: #{@index.to_sym.inspect}, algorithm: :concurrently, if_exists: true
@@ -90,13 +84,14 @@ module SchemaReaper
 
     def drop_table
       down_msg = "#{@table} and its rows are gone; restore from a backup if you need them back"
-      write "drop_#{@table}", <<~RUBY
+      slug = migration_slug("drop", @table)
+      write slug, <<~RUBY
         # frozen_string_literal: true
 
-        # Drops #{@table} and every row in it. Run only after confirming no
+        # Drops #{@table.dump} and every row in it. Run only after confirming no
         # external consumer (reports, ETL, other services) reads it, and with
-        # a backup taken. Remove the #{model} model, if any, in the same deploy.
-        class Drop#{camelize(@table)}Table < ActiveRecord::Migration[#{migration_version}]
+        # a backup taken. Remove its model, if any, in the same deploy.
+        class #{class_name(slug)} < ActiveRecord::Migration[#{migration_version}]
           def up
             drop_table #{@table.to_sym.inspect}
           end
@@ -109,14 +104,14 @@ module SchemaReaper
     end
 
     def stage_one
-      note = "Add `self.ignored_columns += %w[#{@column}]` to the #{model} model, " \
+      note = "Add `self.ignored_columns += #{[@column].inspect}` to the #{model} model, " \
              "then deploy STEP 2 after a soak period."
-      write "ignore_#{@table}_#{@column}", <<~RUBY
+      slug = migration_slug("ignore", @table, @column)
+      write slug, <<~RUBY
         # frozen_string_literal: true
 
-        # STEP 1 of 2. Deploy this alone and let it soak. It only tells
-        # ActiveRecord to stop selecting the column; nothing is dropped.
-        class Ignore#{camel}Column < ActiveRecord::Migration[#{migration_version}]
+        # STEP 1 of 2. Add the ignored_columns setting to the model and deploy it with this reminder.
+        class #{class_name(slug)} < ActiveRecord::Migration[#{migration_version}]
           def up
             say #{note.inspect}
           end
@@ -129,14 +124,15 @@ module SchemaReaper
 
     def stage_two
       down_msg = "recreate :#{@column} on :#{@table} manually if you need it back"
-      write "drop_#{@table}_#{@column}", <<~RUBY
+      slug = migration_slug("drop", @table, @column)
+      write slug, <<~RUBY
         # frozen_string_literal: true
 
         # STEP 2 of 2. Run only after STEP 1 has been deployed and verified in
         # production (nothing reads the column, no errors).
-        class Drop#{camel}Column < ActiveRecord::Migration[#{migration_version}]
+        class #{class_name(slug)} < ActiveRecord::Migration[#{migration_version}]
           def up
-            remove_column :#{@table}, :#{@column}
+            remove_column #{@table.to_sym.inspect}, #{@column.to_sym.inspect}
           end
 
           def down
@@ -147,36 +143,40 @@ module SchemaReaper
     end
 
     def write(slug, body)
-      @seq = (@seq || -1) + 1
-      ts = (Time.now + @seq).strftime("%Y%m%d%H%M%S")
-      path = File.join(@dir, "#{ts}_#{slug.tr(".", "_")}.rb")
-      File.write(path, body)
-      path
+      File.open(@dir) do |directory|
+        directory.flock(File::LOCK_EX)
+        existing = Dir.children(@dir).grep(/\A\d+_.*\.rb\z/)
+        raise Error, "migration already exists for #{slug}" if existing.any? { |f| f.sub(/\A\d+_/, "") == "#{slug}.rb" }
+
+        version = [Time.now.utc.strftime("%Y%m%d%H%M%S").to_i, existing.map(&:to_i).max.to_i + 1].max
+        path = File.join(@dir, "#{version}_#{slug}.rb")
+        File.open(path, "wx") { |file| file.write(body) }
+        path
+      end
+    end
+
+    def migration_slug(action, *names)
+      parts = names.map do |name|
+        name.match?(/\A[a-z][a-z0-9_.]*\z/) ? name.tr(".", "_") : "identifier_#{name.unpack1("H*")}"
+      end
+      ([action] + parts).join("_")
+    end
+
+    def class_name(slug)
+      return ActiveSupport::Inflector.camelize(slug) if defined?(ActiveSupport::Inflector)
+
+      slug.split("_").map(&:capitalize).join
     end
 
     # Match the host app's Rails minor version when ActiveRecord is loaded,
     # otherwise a sane recent default the developer can edit.
     def migration_version
-      return "7.1" unless defined?(ActiveRecord::VERSION::STRING)
-
-      ActiveRecord::VERSION::STRING.split(".").first(2).join(".")
-    end
-
-    def camel
-      camelize("#{@table}_#{@column}")
-    end
-
-    def camelize(str)
-      str.split(/[_.]/).map(&:capitalize).join
+      version = Gem.loaded_specs["activerecord"]&.version
+      version ? version.segments.first(2).join(".") : "7.1"
     end
 
     def model
-      singular.split("_").map(&:capitalize).join
-    end
-
-    def singular
-      rule = SINGULAR_RULES.find { |pattern, _| @table.match?(pattern) }
-      rule ? @table.sub(rule[0], rule[1]) : @table
+      class_name(Inflect.singularize(@table.split(".").last))
     end
   end
 end

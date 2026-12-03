@@ -64,25 +64,18 @@ module SchemaReaper
     end
 
     desc "generate-migration TABLE [COLUMN]",
-         "Emit a staged removal migration pair for a column, or a removal migration for an index (--index) or table"
+         "Generate one column stage, or a removal migration for an index (--index) or table"
     option :index, type: :string, desc: "name of an index on TABLE to remove instead of a column"
+    option :stage, type: :string, enum: %w[ignore drop], desc: "column stage (default: ignore)"
     def generate_migration(table, column = nil)
-      if options[:index] && column
-        console.problem("pass either COLUMN or --index, not both")
-        exit 1
-      end
-      return generate_index_migration(table, options[:index]) if options[:index]
-      return generate_table_migration(table) unless column
-
-      paths = MigrationGenerator.new(table: table, column: column).call
-      console.title("generate-migration", "#{table}.#{column}")
-      console.ok("created two migrations:")
-      paths.each { |p| console.info("  #{p}") }
-      console.blank
-      console.list("next:", [
-                     "deploy step 1 (adds `#{column}` to ignored_columns) and let it soak",
-                     "run step 2 (`remove_column`) only once nothing has broken"
-                   ])
+      path = MigrationGenerator.new(table: table, column: column, index: options[:index],
+                                    stage: options[:stage]).call.first
+      console.title("generate-migration", table)
+      console.ok("created #{path}")
+      migration_guidance(table, column)
+    rescue ArgumentError, SchemaReaper::Error => e
+      console.problem(e.message)
+      exit 1
     end
 
     desc "explain ID", "Show everything known about one finding and the command to act on it"
@@ -102,21 +95,15 @@ module SchemaReaper
 
     private
 
-    def generate_index_migration(table, index)
-      path = MigrationGenerator.new(table: table, index: index).call.first
-      console.title("generate-migration", "#{table} · #{index}")
-      console.ok("created #{path}")
-      console.info("runs with algorithm: :concurrently, so it does not lock writes to #{table}")
-    end
-
-    def generate_table_migration(table)
-      path = MigrationGenerator.new(table: table).call.first
-      console.title("generate-migration", table)
-      console.ok("created #{path}")
-      console.list("before running it:", [
-                     "confirm no external consumer (reports, ETL, other services) reads #{table}",
-                     "take a backup -- its `down` cannot bring the data back"
-                   ])
+    def migration_guidance(table, column)
+      if column && options[:stage] != "drop"
+        console.info("Add #{column.inspect} to the model's ignored_columns and deploy.")
+        console.info("After verifying production, run schema_reaper generate-migration #{table} #{column} --stage drop")
+      elsif options[:index]
+        console.info("Runs concurrently except for partitioned indexes, which require a lock.")
+      elsif !column
+        console.info("Confirm external consumers and take a backup before dropping the table.")
+      end
     end
 
     def config
