@@ -14,6 +14,19 @@ RSpec.describe "scan result: model scope, keep comments, cache" do
 
   let(:result) { SchemaReaper::Static::Scanner.new(config, root: root).scan }
 
+  it "protects an irregularly named model and shares tokens when its inferred table is absent" do
+    Dir.mktmpdir do |dir|
+      models = File.join(dir, "app/models")
+      FileUtils.mkdir_p(models)
+      File.write(File.join(models, "person.rb"), "class Person < ApplicationRecord\n def label; nickname; end\nend")
+      File.write(File.join(models, "other.rb"), "class Other < ApplicationRecord\n def label; external_key; end\nend")
+      schema = fake_schema(fake_table("people", columns: [{ name: "nickname" }, { name: "external_key" }]))
+      runner = SchemaReaper::Runner.new(config: config("column_scope" => "model"), root: dir,
+                                        introspector: -> { schema }, only: %w[dead_table dead_column])
+      expect(runner.run).to be_empty
+    end
+  end
+
   it "maps each model file to its tables" do
     expect(result.models.to_h { |m| [File.basename(m.path), m.tables] }).to eq(
       "order.rb" => %w[orders],

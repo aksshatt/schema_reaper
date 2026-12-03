@@ -7,15 +7,6 @@ module SchemaReaper
     class DeadTable < Base
       Registry.register(self)
 
-      # Enough of Rails' inflector for table names. A wrong guess only costs a
-      # redundant lookup -- every form is checked and any hit counts -- so the
-      # rules stay small rather than trying to be complete.
-      SINGULAR_RULES = [
-        [/ies\z/, "y"],               # activities -> activity
-        [/(ss|sh|ch|x|z)es\z/, '\1'], # addresses  -> address, boxes -> box
-        [/s\z/, ""]                   # employees  -> employee
-      ].freeze
-
       def call
         schema.tables.reject { |t| ignored?(t) }.filter_map { |t| dead(t) }
       end
@@ -50,16 +41,13 @@ module SchemaReaper
       # to billing + invoices, and the model is Invoice.
       def referenced?(table)
         bare = table.name.split(".").last
-        singular = singularize(bare)
+        return true if ctx.scan.models.any? { |model| model.tables.include?(table.name) || model.tables.include?(bare) }
+
+        singular = Inflect.singularize(bare)
         forms = [bare, singular, camelize(bare), camelize(singular)]
         return true if forms.any? { |form| used?(form) }
 
         embedded_in_identifier?(bare)
-      end
-
-      def singularize(name)
-        rule = SINGULAR_RULES.find { |pattern, _| name.match?(pattern) }
-        rule ? name.sub(rule[0], rule[1]) : name
       end
 
       # Route helpers, i18n keys and CSS selectors bury a table name inside a

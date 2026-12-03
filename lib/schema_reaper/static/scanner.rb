@@ -83,18 +83,18 @@ module SchemaReaper
       end
 
       # @return [Result]
-      def scan
+      def scan(table_names: nil)
         cache = Cache.new(@config.scan_cache && File.expand_path(@config.scan_cache, @root),
                           key: [SchemaReaper::VERSION, MACRO_COLUMN_TEMPLATES.keys])
         entries = ruby_files.map { |f| [f, cache.lookup(f, :ruby) { ruby_entry(f) }] } +
                   view_files.map { |f| [f, cache.lookup(f, :view) { view_entry(f) }] }
         cache.save(entries)
-        build_result(entries)
+        build_result(entries, table_names)
       end
 
       private
 
-      def build_result(entries)
+      def build_result(entries, table_names)
         tokens = Set.new
         shared = Set.new
         models = []
@@ -105,7 +105,7 @@ module SchemaReaper
           tokens.merge(file_tokens)
           keeps.merge!(entry["keeps"])
           model_tables = entry["model"] && tables[entry["model"]["path"]]
-          if model_tables
+          if model_tables && (!table_names || model_tables.any? { |t| table_names.include?(t) })
             models << ModelFile.new(path: path, tables: model_tables, tokens: file_tokens)
           else
             shared.merge(file_tokens) # not a model we could place: its names count everywhere

@@ -7,6 +7,8 @@ module SchemaReaper
   class Runner
     SEVERITY_RANK = { high: 0, medium: 1, low: 2 }.freeze
 
+    REMOVAL_TYPES = %i[dead_column always_null_column single_value_column unused_index duplicate_index].freeze
+
     # only / except - analyzer type names (strings or symbols) to restrict the
     #                 run to, or to leave out. Unknown names raise Error.
     # min_confidence  - drop findings below this; defaults to the config key.
@@ -26,7 +28,7 @@ module SchemaReaper
       selected = analyzers
       db = schema
       warn_missing_query_history(db) if selected.include?(Analyzers::UnusedIndex)
-      scan = Static::Scanner.new(@config, root: @root).scan
+      scan = Static::Scanner.new(@config, root: @root).scan(table_names: db.tables.to_set(&:name))
       ctx = Analyzers::Context.new(
         schema: db,
         used_tokens: scan.tokens,
@@ -38,12 +40,8 @@ module SchemaReaper
       )
 
       findings = selected.flat_map { |klass| klass.new(ctx).call }
-      dedupe(kept_in_code(findings, scan.keeps)).select { |f| f.confidence >= @min_confidence }
-                                                .sort_by do |f|
-        [
-          -f.confidence, f.id
-        ]
-      end
+      eligible = kept_in_code(findings, scan.keeps).select { |f| f.confidence >= @min_confidence }
+      dedupe(eligible).sort_by { |f| [-f.confidence, f.id] }
     end
 
     # Analyzer types this run covers, as strings, or nil when every analyzer
@@ -98,14 +96,9 @@ module SchemaReaper
     end
 
     def dedupe(findings)
-      collapse_targets(drop_findings_on_dead_tables(findings))
-    end
-
-    # When a whole table is dead, its per-column and per-index findings are
-    # noise -- keep only the table-level finding for that table.
-    def drop_findings_on_dead_tables(findings)
-      dead_tables = findings.select { |f| f.type == :dead_table }.to_set(&:table)
-      findings.reject { |f| f.type != :dead_table && dead_tables.include?(f.table) }
+      removal, independent = findings.partition { |f| REMOVAL_TYPES.include?(f.type) }
+      dead_tables = independent.select { |f| f.type == :dead_table }.to_set(&:table)
+      independent + collapse_targets(removal.reject { |f| dead_tables.include?(f.table) })
     end
 
     # Several analyzers can flag the same physical column or index (e.g.
