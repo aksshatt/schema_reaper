@@ -8,6 +8,63 @@
 - Require recent, distinct active dates for runtime confidence. Report runtime coverage and the latest observation in findings and doctor.
 - Keep expired-baseline messages on stderr and compare trend snapshots with matching scan settings.
 
+## [2.2.0] - 2026-11-30
+
+### Changed
+- The terminal scan report presents findings by severity, with labeled evidence,
+  suggested actions and an explain command for individual findings. Repeated
+  findings show their confidence range. Interactive scans display progress
+  through database introspection, application scanning and analysis.
+
+### Fixed
+- Duplicate-index recommendations preserve indexes referenced by foreign keys,
+  account for INCLUDE columns, and exclude invalid indexes from comparisons.
+  See [#31](https://github.com/aksshatt/schema_reaper/pull/31).
+- **`duplicate_index` no longer weakens a uniqueness guarantee.** A
+  `UNIQUE NULLS NOT DISTINCT` index (PostgreSQL 15+) could be flagged as a
+  duplicate of a plain unique index on the same column -- dropping it would
+  let a second NULL in. Which of the two was flagged came down to their
+  names. A unique index is now only dropped in favour of one at least as
+  strong, and the NULLS NOT DISTINCT one is kept.
+- **`duplicate_index` only pairs indexes that can stand in for each other.**
+  Indexes were compared by column names alone, so a btree on a range column
+  was flagged as a duplicate of the GiST index behind an `EXCLUDE`
+  constraint -- and since 2.1.1 always, as the constraint's index was
+  preferred as the one to keep. Dropping it loses the btree's sorted output.
+  Two indexes now count as duplicates only with the same access method,
+  operator classes, collations and sort options, and only a btree is treated
+  as covering its leading prefix.
+- **A table another table's foreign key references is no longer reported as
+  dead.** `dead_table` suggested a `drop_table` that PostgreSQL refuses while
+  the foreign key exists, and `dead_column` likewise flagged a unique column
+  only a foreign key references. Inbound foreign keys now count as
+  dependents, like views and rules; a self-referencing one does not make its
+  own table look used.
+
+## [2.1.1] - 2026-11-27
+
+### Fixed
+- **Columns and tables the database itself reads are no longer reported as
+  dead.** A column read only by a view, a materialized view, a rule, a
+  generated column's expression or an `UPDATE OF` trigger looked unused to
+  the code scan, so `dead_column` suggested a `remove_column` that PostgreSQL
+  refuses (or that takes the view with it under `CASCADE`). The same went for
+  a table only a view or another table's rule uses, and `dead_table`.
+  Introspection now reads these dependencies from `pg_depend` -- in one query
+  for the whole database, not one per table -- and files any that point at a
+  partition under its partitioned parent. `dead_column` and `dead_table` skip
+  what they cover, and `always_null_column` / `single_value_column` still
+  report the column but name what blocks its removal. Trigger *functions*
+  record no column dependencies, so columns they alone touch are still
+  invisible. (#30, @mitkush)
+- **Indexes that back a constraint are never offered for removal.**
+  `unused_index` flagged the index behind an `EXCLUDE` constraint (it is not
+  unique, so the existing guard missed it), and `duplicate_index` could pick a
+  `UNIQUE` constraint's index over a plain unique index on the same columns.
+  In both cases the suggested `remove_index` fails: only dropping the
+  constraint removes such an index. `duplicate_index` now keeps the
+  constraint's index and flags the plain one. (#30, @mitkush)
+
 ## [2.1.0] - 2026-10-14
 
 ### Fixed

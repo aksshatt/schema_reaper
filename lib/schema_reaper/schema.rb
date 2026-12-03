@@ -3,11 +3,21 @@
 module SchemaReaper
   # Plain-data representation of the database, produced by an introspector.
   # No ActiveRecord objects leak past this boundary.
+  # dependents: database objects that use the column -- views, materialized
+  # views, rules, generated columns, `UPDATE OF` triggers, foreign keys that
+  # reference it -- as labels such as
+  # "view active_users". Dropping the column would fail or cascade into them.
   Column = Struct.new(
     :name, :sql_type, :null, :default, :bytes,
-    :distinct_values, :null_fraction,
+    :distinct_values, :null_fraction, :dependents,
     keyword_init: true
   ) do
+    # Introspectors (and hand-built test schemas) that predate dependency
+    # tracking leave this nil.
+    def dependents
+      self[:dependents] || []
+    end
+
     # true when every row holds NULL (pg_stats null_frac == 1)
     def always_null?
       null_fraction && null_fraction >= 1.0
@@ -21,12 +31,36 @@ module SchemaReaper
 
   # partitioned: an index on a partitioned parent (relkind 'I'). PostgreSQL
   # cannot DROP one CONCURRENTLY, so removal advice differs.
+  # included: INCLUDE payload columns. key_names: key column names (nil for
+  # an expression). valid: false for an index a failed CONCURRENTLY build
+  # left behind. protected: backs a constraint, replica identity or CLUSTER.
+  # constraint: the PRIMARY KEY, UNIQUE or EXCLUDE constraint the index
+  # enforces, or a foreign key that depends on it. DROP INDEX refuses such an
+  # index -- only dropping the constraint removes it.
+  # access_method: btree, gist, gin, hash, brin, ...
+  # key_options: per key column, its operator class, collation and
+  # DESC / NULLS FIRST options, opaque but comparable.
+  # nulls_not_distinct: UNIQUE NULLS NOT DISTINCT (PostgreSQL 15+), which also
+  # allows only one NULL -- a stronger guarantee than a plain unique index.
+  #
+  # Hand-built schemas that predate these leave them nil, which compares
+  # equal to nil and is treated as a default, valid btree.
   Index = Struct.new(:name, :columns, :unique, :primary, :scans, :partial, :partitioned, :included, :key_names,
-                     :access_method, :valid, :protected, :semantics, :nulls_not_distinct, keyword_init: true) do
+                     :access_method, :valid, :protected, :key_options, :nulls_not_distinct, :constraint,
+                     keyword_init: true) do
+    # Each key column with its options: two indexes are interchangeable only
+    # when these, and the access method, are equal.
+    def keys
+      options = key_options || []
+      columns.each_with_index.map { |column, i| [column, options[i]] }
+    end
+
+    # Whether this index can answer every query `other` can: both usable
+    # btrees whose keys start with all of other's keys, options included,
+    # and holding every column other carries as INCLUDE payload. Only a btree
+    # is searchable by a leading prefix of its columns.
     def covers?(other)
-      length = other.columns.length
-      usable_btree? && other.usable_btree? && columns.first(length) == other.columns &&
-        Array(semantics).first(length) == Array(other.semantics) &&
+      usable_btree? && other.usable_btree? && keys.first(other.columns.length) == other.keys &&
         (Array(other.included) - columns - Array(included)).empty?
     end
 
@@ -40,6 +74,15 @@ module SchemaReaper
     # partial index is simply never treated as covering another.
     def partial?
       !!partial
+    end
+
+    def constraint_backed?
+      !!constraint
+    end
+
+    # Never offered for removal: DROP INDEX would fail or break a guarantee.
+    def protected?
+      !!protected || constraint_backed?
     end
   end
 
@@ -60,14 +103,23 @@ module SchemaReaper
     end
   end
 
+  # dependents: views, materialized views, rules on other tables and foreign
+  # keys from other tables that use this table, as labels such as "view
+  # active_users", "rule log_to_t on audit" or "foreign key fk_x on orders".
+  # A table one of them uses is not dead, whatever the application code says
+  # -- and DROP TABLE would fail, or CASCADE them away.
   Table = Struct.new(
-    :name, :columns, :indexes, :primary_key, :foreign_keys, :foreign_key_constraints, :row_count,
+    :name, :columns, :indexes, :primary_key, :foreign_keys, :foreign_key_constraints, :row_count, :dependents,
     keyword_init: true
   ) do
     # Introspectors (and hand-built test schemas) that predate constraint
     # details leave this nil.
     def foreign_key_constraints
       self[:foreign_key_constraints] || []
+    end
+
+    def dependents
+      self[:dependents] || []
     end
 
     def column_names
