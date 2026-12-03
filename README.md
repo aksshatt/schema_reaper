@@ -61,8 +61,8 @@ You get a report like this:
 </picture>
 
 Findings that say the same thing about different tables are rolled up into one
-entry; when several analyzers flag the same column, the strongest finding wins
-and notes the others that agreed. `schema_reaper` never changes your database —
+entry; when several removal checks flag the same column, the strongest finding wins
+and notes the others that agreed. Independent health warnings remain visible. `schema_reaper` never changes your database —
 it only reads, and hands you migrations to review.
 
 ## Install
@@ -117,7 +117,8 @@ bundle exec schema_reaper baseline --prune        # drop entries that no longer 
 bundle exec schema_reaper explain users/legacy_api_token   # one finding in full + next step
 bundle exec schema_reaper doctor                  # is the setup good enough to trust a scan?
 bundle exec schema_reaper trend                   # snapshot + progress delta
-bundle exec schema_reaper generate-migration users legacy_api_token   # column: staged pair
+bundle exec schema_reaper generate-migration users legacy_api_token   # column: ignore stage
+bundle exec schema_reaper generate-migration users legacy_api_token --stage drop  # after the soak
 bundle exec schema_reaper generate-migration users --index index_users_on_legacy_token
 bundle exec schema_reaper generate-migration old_audit_logs           # whole table
 ```
@@ -136,6 +137,9 @@ bundle exec schema_reaper generate-migration old_audit_logs           # whole ta
 | `--record` | off | also append this run to the history log used by `trend` |
 | `--color` / `--no-color` | auto | force colour on or off (works on every command) |
 | `--config PATH` | `.schema_reaper.yml` | config file to load (works on every command) |
+
+Trend snapshots compare runs with the same selected analyzers and confidence threshold.
+History from earlier versions has unknown scope and starts a separate series when upgraded.
 
 Colour is automatic on a terminal, and off when output is piped or `NO_COLOR` is set.
 
@@ -346,11 +350,12 @@ or, in Rails, boot with `SCHEMA_REAPER_TRACK=1` (and optionally
 the tables named in executed SQL (pass `track_sql: false` to opt out), so a
 table read only through raw SQL isn't reported as dead. The log rotates to
 `runtime.jsonl.1` past `runtime_log_max_bytes` (50 MB), and both generations
-are read. Let it run in staging or
-production for a couple of weeks. A column unseen in **both** code and
-≥ 14 observed days of runtime data (`min_age_days` in
-[`.schema_reaper.yml`](#configuration)) reaches **0.9** confidence (0.8 if it's
-`NOT NULL`).
+are read. By default, the tracker must have samples on 14 distinct UTC dates
+within the last 28 calendar days, with the latest sample in the last 48 hours.
+The window scales to twice the configured `min_age_days`. Once coverage meets
+both conditions, a nullable column unseen in code and runtime reaches 0.9
+confidence (0.8 for a non-nullable column). `doctor` shows coverage and the
+last observation. Recorded reads protect a column even when coverage is sparse.
 
 > [!NOTE]
 > This is separate from [production automation](#production-automation): the
@@ -362,18 +367,22 @@ production for a couple of weeks. A column unseen in **both** code and
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/safety-dark.svg">
-  <img src="docs/assets/safety-light.svg" width="100%" alt="generate-migration writes two migrations. Step 1 adds the column to ignored_columns and is deployed; nothing is dropped. Once it has soaked in production and nothing reads the column, step 2 runs remove_column, which is irreversible.">
+  <img src="docs/assets/safety-light.svg" width="100%" alt="generate-migration writes one stage per invocation. Add the column to ignored_columns and deploy; nothing is dropped. Once it has soaked in production and nothing reads the column, step 2 runs remove_column, which is irreversible.">
 </picture>
 
-`schema_reaper` never drops anything itself. For a dead column,
-`generate-migration users legacy_api_token` writes a pair:
+Generate each column migration in its own deployment:
 
-1. **`…_ignore_users_legacy_api_token.rb`** — a no-op migration that reminds
-   you to add `self.ignored_columns += %w[legacy_api_token]` to the model. Deploy
-   that. Nothing is dropped; ActiveRecord just stops selecting the column.
-2. **`…_drop_users_legacy_api_token.rb`** — the `remove_column`. Run it only
-   after step 1 has soaked in production and nothing broke. Its `down` raises
-   `ActiveRecord::IrreversibleMigration` on purpose.
+1. Run `schema_reaper generate-migration users legacy_api_token`. It writes the
+   ignore-stage reminder. Add `self.ignored_columns += %w[legacy_api_token]` to
+   the model yourself and deploy that change with the reminder.
+2. After verifying production traffic through a soak period, run
+   `schema_reaper generate-migration users legacy_api_token --stage drop` and
+   review the generated `remove_column` migration for the next deploy. Its
+   rollback raises `ActiveRecord::IrreversibleMigration`.
+
+If you generated a pair with v2.1.0, review any pending files before upgrading.
+Keep the pending drop out of the ignore-stage deployment and make each pending
+class name match its filename. Preserve migrations that have already run.
 
 The data-driven fixes are cautious too: `always_null_column` asks you to
 confirm with a `SELECT count(...)` first, `single_value_column` to check the

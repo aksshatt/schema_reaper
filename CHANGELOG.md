@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Generate each column migration in a separate invocation. Pass `--stage drop` after deploying the model change. Generated filenames match the classes Rails loads.
+- Batch PostgreSQL catalog reads across tables. Index checks now account for included columns, access method, validity and composite foreign keys.
+- Preserve independent health warnings during deduplication. Use Rails inflections when available and keep column references from unresolved models in shared scope.
+- Require recent, distinct active dates for runtime confidence. Report runtime coverage and the latest observation in findings and doctor.
+- Keep expired-baseline messages on stderr and compare trend snapshots with matching scan settings.
+
 ## [2.1.0] - 2026-10-14
 
 ### Fixed

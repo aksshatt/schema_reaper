@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="210" viewBox="0 0 1000 210" role="img"
      aria-labelledby="title desc">
   <title id="title">The staged removal path</title>
-  <desc id="desc">generate-migration writes two migrations. Step 1 adds the column to ignored_columns and is deployed; nothing is dropped. Once it has soaked in production and nothing reads the column, step 2 runs remove_column, which is irreversible.</desc>
+  <desc id="desc">generate-migration writes one stage per invocation. Add the column to ignored_columns and deploy; nothing is dropped. Once it has soaked in production and nothing reads the column, step 2 runs remove_column, which is irreversible.</desc>
   <style>
     .pop { opacity: 0; animation: pop .5s ease-out forwards; }
     .flow { stroke-dasharray: 6 6; animation: flow 1.2s linear infinite; }
@@ -27,7 +27,7 @@
       <circle cx="60" cy="92" r="15" fill="#ddf4ff" stroke="#0969da" stroke-width="3"/>
       <circle cx="60" cy="92" r="5" fill="#0969da"/>
       <text x="60" y="60" text-anchor="start" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="16" font-weight="700" fill="#1f2328">generate-migration</text>
-      <text x="60" y="134" text-anchor="start" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace" font-size="12.5" fill="#59636e">writes the pair</text></g>
+      <text x="60" y="134" text-anchor="start" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace" font-size="12.5" fill="#59636e">writes ignore stage</text></g>
 <g class="pop" style="animation-delay:0.65s">
       <circle cx="340" cy="92" r="15" fill="#dafbe1" stroke="#1a7f37" stroke-width="3"/>
       <circle cx="340" cy="92" r="5" fill="#1a7f37"/>
@@ -41,7 +41,7 @@
 <g class="pop" style="animation-delay:1.55s">
       <circle cx="940" cy="92" r="15" fill="#ffebe9" stroke="#cf222e" stroke-width="3"/>
       <circle cx="940" cy="92" r="5" fill="#cf222e"/>
-      <text x="940" y="60" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="16" font-weight="700" fill="#1f2328">2 · drop</text>
+      <text x="940" y="60" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="16" font-weight="700" fill="#1f2328">2 · --stage drop</text>
       <text x="940" y="134" text-anchor="end" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace" font-size="12.5" fill="#59636e">remove_column — irreversible</text></g>
 <g class="pop" style="animation-delay:1.3s">
       <rect x="250" y="160" width="180" height="28" rx="14" fill="#dafbe1"/>

@@ -157,10 +157,10 @@ for theme, t in THEMES.items():
     parts = [f'<line x1="60" y1="{y0}" x2="940" y2="{y0}" stroke="{t["track"]}" stroke-width="4" stroke-linecap="round"/>',
              f'<line class="progress" x1="60" y1="{y0}" x2="940" y2="{y0}" stroke="{t["ok"]}" stroke-width="4" stroke-linecap="round"/>']
     steps = [
-        (60, "generate-migration", "writes the pair", t["blue"], t["bluebg"]),
+        (60, "generate-migration", "writes ignore stage", t["blue"], t["bluebg"]),
         (340, "1 · ignore", "self.ignored_columns += %w[col]", t["ok"], t["okbg"]),
         (610, "soak in production", "until nothing reads it", t["amber"], t["amberbg"]),
-        (940, "2 · drop", "remove_column — irreversible", t["bad"], t["badbg"]),
+        (940, "2 · --stage drop", "remove_column — irreversible", t["bad"], t["badbg"]),
     ]
     for i, (x, title, sub, color, bg) in enumerate(steps):
         anchor = "start" if i == 0 else "end" if i == len(steps) - 1 else "middle"
@@ -176,7 +176,7 @@ for theme, t in THEMES.items():
       <rect x="760" y="{y0 + 68}" width="180" height="28" rx="14" fill="{t['badbg']}"/>
       <text x="850" y="{y0 + 87}" text-anchor="middle" font-family="{SANS}" font-size="13" font-weight="600" fill="{t['bad']}">only after the soak</text></g>''')
     svg_static(f"safety-{theme}.svg", W, H, "The staged removal path",
-        "generate-migration writes two migrations. Step 1 adds the column to ignored_columns and is deployed; "
+        "generate-migration writes one stage per invocation. Add the column to ignored_columns and deploy; "
         "nothing is dropped. Once it has soaked in production and nothing reads the column, step 2 runs "
         "remove_column, which is irreversible.",
         "\n".join(parts))
