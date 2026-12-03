@@ -38,7 +38,7 @@ module SchemaReaper
         return if live.empty?
 
         console.notice("#{live.size} baseline entr#{live.size == 1 ? "y has" : "ies have"} expired and count as new:")
-        live.each { |e| console.info("  #{e.id} (expired #{e.expires_on}#{" -- #{e.reason}" if e.reason})") }
+        live.each { |e| console.notice("  #{e.id} (expired #{e.expires_on}#{" -- #{e.reason}" if e.reason})") }
       end
     end
   end
