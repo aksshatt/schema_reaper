@@ -49,7 +49,7 @@ RSpec.describe "PR #26 review fixes: runtime and migrations" do
   end
 
   describe SchemaReaper::Runtime::Report do
-    it "takes the span from string-sorted ISO8601 timestamps without parsing every line" do
+    it "tracks the latest timestamp and distinct dates across unordered input" do
       Dir.mktmpdir do |dir|
         path = File.join(dir, "runtime.jsonl")
         File.write(path, <<~JSONL)
@@ -57,10 +57,9 @@ RSpec.describe "PR #26 review fixes: runtime and migrations" do
           {"key":"a.c","at":"2026-01-01T00:00:00Z"}
           {"key":"a.d","at":null}
         JSONL
-        allow(Time).to receive(:parse).and_call_original
-
-        expect(described_class.load(path).observed_days).to eq(59)
-        expect(Time).to have_received(:parse).twice
+        report = described_class.load(path)
+        expect(report.observed_days).to eq(2)
+        expect(report.last_observed_at).to eq("2026-03-01T00:00:00Z")
       end
     end
   end

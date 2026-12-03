@@ -79,7 +79,7 @@ end
 
 def runtime_report(accessed: [], observed_days: 0)
   SchemaReaper::Runtime::Report.new(
-    accessed: accessed.to_set, observed_days: observed_days
+    accessed: accessed.to_set, observed_days: observed_days, last_observed_at: Time.now.utc.iso8601
   )
 end
 

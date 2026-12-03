@@ -48,7 +48,7 @@ module SchemaReaper
       end
 
       def confidence_for(col)
-        if runtime.present? && runtime.observed_days >= min_runtime_days
+        if runtime.sufficient?(min_runtime_days)
           col.null ? 0.9 : 0.8
         else
           base = col.null ? 0.5 : 0.4
@@ -66,7 +66,7 @@ module SchemaReaper
         ev = ["no `#{col.name}` reference found in scanned code"]
         ev << "column is nullable" if col.null
         ev << if runtime.present?
-                "not read in #{runtime.observed_days} observed day(s) of runtime data"
+                "no recorded read; #{runtime.coverage_description(min_runtime_days)}"
               else
                 "static signal only — confidence capped at #{STATIC_ONLY_CAP}"
               end

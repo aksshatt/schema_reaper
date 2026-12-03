@@ -46,7 +46,7 @@ RSpec.describe "doctor and explain" do
       end
     end
 
-    it "reports a long-enough runtime log and expired baseline entries" do
+    it "reports sparse runtime coverage and expired baseline entries" do
       Dir.mktmpdir do |dir|
         File.write(File.join(dir, "rt.jsonl"), <<~JSONL)
           {"key":"users.email","at":"2026-01-01T00:00:00Z"}
@@ -58,7 +58,8 @@ RSpec.describe "doctor and explain" do
         SchemaReaper::Baseline.new(cfg.baseline_path).write([f], expires_on: Date.today - 1)
 
         described_class.new(config: cfg, root: dir, introspector: introspector(healthy), console: console).call
-        expect(out.string).to include("31 day(s), 2 column(s) seen", "1 entry has expired: dead_column/users/x")
+        expect(out.string).to include("last observation 2026-02-01T00:00:00Z -- insufficient coverage",
+                                      "1 entry has expired: dead_column/users/x")
       end
     end
   end

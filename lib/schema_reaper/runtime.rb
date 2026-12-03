@@ -4,53 +4,73 @@ require "json"
 require "set"
 require "fileutils"
 require "time"
+require "date"
 
 module SchemaReaper
   # Optional production signal: which columns are actually read/written at
   # runtime. Fused with the static scan to raise (or confirm) confidence.
   module Runtime
     # Aggregated view of a usage log, consumed by analyzers.
-    Report = Struct.new(:accessed, :observed_days, keyword_init: true) do
+    Report = Struct.new(:accessed, :observed_days, :last_observed_at, :active_dates, keyword_init: true) do
       def self.empty
-        new(accessed: Set.new, observed_days: 0)
+        new(accessed: Set.new, observed_days: 0, active_dates: [])
       end
 
-      # Reads the rotated generation (path.1) too, so rotation never shortens
-      # the observed window. Several processes append to one log, so lines are
-      # not in time order -- the span is min..max, not first..last line.
+      # The store emits UTC ISO8601. Parse each distinct date once even for a
+      # busy log, and count dates across both generations without duplication.
       def self.load(path)
-        return empty unless path
+        report = empty
+        return report unless path
 
-        files = [Store.rotated_path(path), path].select { |f| File.exist?(f) }
-        return empty if files.empty?
-
-        seen = Set.new
-        first = last = nil
-        files.each do |file|
-          File.foreach(file) do |line|
-            row = JSON.parse(line)
-            seen << row["key"]
-            # Store writes UTC ISO8601 ("2026-01-05T00:00:00Z"), which sorts
-            # correctly as a string -- far cheaper than parsing every line of
-            # a log that can hold millions. Only the extremes are parsed.
-            ts = row["at"]
-            next unless ts.is_a?(String)
-
-            first = ts if first.nil? || ts < first
-            last = ts if last.nil? || ts > last
-          rescue JSON::ParserError
-            next
-          end
+        latest_by_day = {}
+        now = Time.now.utc.iso8601
+        [Store.rotated_path(path), path].each do |file|
+          File.foreach(file) { |line| report.observe(line, latest_by_day, now) }
+        rescue Errno::ENOENT
+          next
         end
-        new(accessed: seen, observed_days: day_span(first, last))
+        report.active_dates = latest_by_day.keys.filter_map do |day|
+          Date.iso8601(day)
+        rescue Date::Error
+          nil
+        end
+        report.last_observed_at = report.active_dates.map { |day| latest_by_day.fetch(day.iso8601) }.max
+        report.observed_days = report.active_dates.size
+        report
       end
 
-      def self.day_span(first, last)
-        return 0 unless first && last
+      def observe(line, latest_by_day, now)
+        row = JSON.parse(line)
+        return unless row.is_a?(Hash) && row["key"].is_a?(String)
 
-        ((Time.parse(last) - Time.parse(first)) / 86_400).ceil
-      rescue ArgumentError
-        0
+        accessed << row["key"]
+        ts = row["at"]
+        return unless ts.is_a?(String) && ts <= now
+        return unless ts.match?(/\A\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\dZ\z/)
+
+        day = ts[0, 10]
+        latest_by_day[day] = ts if !latest_by_day[day] || ts > latest_by_day[day]
+      rescue JSON::ParserError
+        nil
+      end
+
+      def recent_days(need, today = Time.now.utc.to_date)
+        return observed_days unless active_dates
+
+        first = today - [2 * need, 1].max + 1
+        active_dates.count { |date| date.between?(first, today) }
+      end
+
+      def sufficient?(need)
+        return false unless last_observed_at && present?
+
+        now = Time.now.utc
+        last_observed_at.between?((now - (2 * 86_400)).iso8601, now.iso8601) && recent_days(need, now.to_date) >= need
+      end
+
+      def coverage_description(need)
+        "#{observed_days} active day(s), #{recent_days(need)} recent (#{need} required), " \
+          "last observation #{last_observed_at || "unknown"}"
       end
 
       # Raw-SQL access recorded by the tracker's SQL subscriber, keyed

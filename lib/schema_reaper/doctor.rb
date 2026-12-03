@@ -99,10 +99,10 @@ module SchemaReaper
       if report.empty?
         warn_check("runtime log", "none at #{@config.runtime_log} -- dead_column confidence stays capped at " \
                                   "#{Analyzers::DeadColumn::STATIC_ONLY_CAP}; see README > Runtime signal")
-      elsif report.observed_days < need
-        warn_check("runtime log", "#{report.observed_days} of #{need} day(s) observed -- not trusted yet")
+      elsif !report.sufficient?(need)
+        warn_check("runtime log", "#{report.coverage_description(need)} -- insufficient coverage")
       else
-        ok("runtime log", "#{report.observed_days} day(s), #{report.accessed.size} column(s) seen")
+        ok("runtime log", "#{report.coverage_description(need)}, #{report.accessed.size} keys seen")
       end
     end
 

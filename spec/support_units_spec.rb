@@ -113,7 +113,7 @@ RSpec.describe "supporting units" do
         report = described_class.load(path)
         expect(report.read?("users", "email")).to be(true)
         expect(report.read?("users", "gone")).to be(false)
-        expect(report.observed_days).to eq(19)
+        expect(report.observed_days).to eq(2)
       end
     end
   end

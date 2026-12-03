@@ -4,7 +4,7 @@ require "tmpdir"
 
 RSpec.describe "runtime log extras" do
   describe SchemaReaper::Runtime::Report do
-    it "spans min..max timestamps even when lines are out of order" do
+    it "counts distinct active dates even when lines are out of order" do
       Dir.mktmpdir do |dir|
         path = File.join(dir, "runtime.jsonl")
         File.write(path, <<~JSONL)
@@ -13,7 +13,20 @@ RSpec.describe "runtime log extras" do
           {"key":"users.email","at":"2026-01-05T00:00:00Z"}
         JSONL
 
-        expect(described_class.load(path).observed_days).to eq(9)
+        expect(described_class.load(path).observed_days).to eq(3)
+      end
+    end
+
+    it "requires distinct recent dates and a fresh sample to raise confidence" do
+      Dir.mktmpdir do |dir|
+        path = File.join(dir, "usage")
+        now = Time.utc(2026, 10, 31, 12)
+        allow(Time).to receive(:now).and_return(now)
+        [([0] * 14) + [30], (3..16).to_a, (0..13).to_a].zip([false, false, true]).each do |days, trusted|
+          rows = days.map { |d| JSON.generate(key: "users.name", at: (now - (d * 86_400)).iso8601) }
+          File.write(path, rows.join("\n"))
+          expect(described_class.load(path).sufficient?(14)).to eq(trusted)
+        end
       end
     end
 
@@ -25,7 +38,7 @@ RSpec.describe "runtime log extras" do
 
         report = described_class.load(path)
         expect(report.accessed).to include("users.old", "users.new")
-        expect(report.observed_days).to eq(19)
+        expect(report.observed_days).to eq(2)
       end
     end
   end
