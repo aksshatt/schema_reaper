@@ -53,6 +53,10 @@ module SchemaReaper
       analyzers.map { |k| k.type.to_s }
     end
 
+    def history_scope
+      { "analyzers" => analyzers.map { |klass| klass.type.to_s }.sort, "min_confidence" => @min_confidence }
+    end
+
     private
 
     # `# schema_reaper:keep TARGET` in code silences a finding. TARGET is a

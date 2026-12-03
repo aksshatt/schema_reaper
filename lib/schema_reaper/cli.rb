@@ -33,7 +33,7 @@ module SchemaReaper
       findings = run(min_confidence: options[:min_confidence])
       render_report(findings)
 
-      History.new(config.history_log).record(findings) if options[:record]
+      History.new(config.history_log).record(findings, scope: runner.history_scope) if options[:record]
       enforce_baseline(findings) if options[:ci]
     end
 
@@ -57,8 +57,10 @@ module SchemaReaper
     desc "trend", "Append a snapshot and print progress over time"
     def trend
       history = History.new(config.history_log)
-      history.record(run)
-      Reporters::Trend.new(history.trend, color: options[:color]).render
+      findings = run
+      scope = runner.history_scope
+      history.record(findings, scope: scope)
+      Reporters::Trend.new(history.trend(scope: scope), color: options[:color]).render
     end
 
     desc "generate-migration TABLE [COLUMN]",

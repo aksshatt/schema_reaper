@@ -89,11 +89,28 @@ RSpec.describe "supporting units" do
   end
 
   describe SchemaReaper::History do
+    it "compares matching analyzer sets and thresholds across interleaved and legacy records" do
+      Dir.mktmpdir do |dir|
+        path = File.join(dir, "history.jsonl")
+        File.open(path, "w") { |f| f.puts JSON.generate(at: "old", count: 9, reclaimable_bytes: 0, ids: ["legacy"]) }
+        hist = described_class.new(path)
+        scope = { "analyzers" => ["dead_column"], "min_confidence" => 0.0 }
+        hist.record([finding], scope: scope)
+        hist.record([], scope: scope.merge("analyzers" => ["dead_table"]))
+        hist.record([], scope: scope.merge("min_confidence" => 0.8))
+        expect(hist.trend[:snapshots]).to eq(1)
+        hist.record([finding], scope: scope)
+        expect(hist.trend).to include(snapshots: 2, resolved_since_prev: [], count_change_total: 0)
+        expect(hist.snapshots.first.scope).to be_nil
+      end
+    end
+
     it "tracks count and byte deltas across snapshots" do
       Dir.mktmpdir do |dir|
         hist = described_class.new(File.join(dir, "history.jsonl"))
-        hist.record([finding])
-        hist.record([])
+        scope = { "analyzers" => ["dead_column"], "min_confidence" => 0.0 }
+        hist.record([finding], scope: scope)
+        hist.record([], scope: scope)
         trend = hist.trend
         expect(trend[:snapshots]).to eq(2)
         expect(trend[:count_change_total]).to eq(-1)

@@ -18,10 +18,12 @@ namespace :schema_reaper do
   desc "Append a snapshot to the history log and print the trend"
   task trend: :environment do
     config = SchemaReaper::Config.load
-    findings = SchemaReaper::Runner.new(config: config).run
+    runner = SchemaReaper::Runner.new(config: config)
+    findings = runner.run
     history = SchemaReaper::History.new(config.history_log)
-    history.record(findings)
-    pp history.trend
+    scope = runner.history_scope
+    history.record(findings, scope: scope)
+    pp history.trend(scope: scope)
   end
 
   desc "Run the production scan+alert job (what the scheduled cron entry calls; runs inline on :async)"
